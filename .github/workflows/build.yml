@@ -1,0 +1,62 @@
+name: Build apps
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ matrix.optional }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-latest, name: mac-apple-silicon, optional: false }
+          - { os: macos-15-intel, name: mac-intel, optional: true }
+          - { os: windows-latest, name: windows, optional: false }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install build tools
+        run: python -m pip install pyinstaller pillow
+      - name: Test the script
+        run: python kipro_monitor.py --selftest --gui
+      - name: Package
+        run: pyinstaller --noconfirm kipro.spec
+
+      - name: Test the packaged Mac app, then zip it
+        if: runner.os == 'macOS'
+        run: |
+          export KIPRO_SELFTEST_LOG="$PWD/selftest.log"
+          "dist/Ki Pro Monitor.app/Contents/MacOS/Ki Pro Monitor" --selftest --gui || { cat selftest.log; exit 1; }
+          codesign --verify --verbose "dist/Ki Pro Monitor.app" || true
+          ditto -c -k --keepParent "dist/Ki Pro Monitor.app" "KiProMonitor-${{ matrix.name }}.zip"
+
+      - name: Test the packaged Windows app, then zip it
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:KIPRO_SELFTEST_LOG = "$PWD\selftest.log"
+          $p = Start-Process -FilePath "dist\KiProMonitor.exe" -ArgumentList "--selftest","--gui" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { if (Test-Path selftest.log) { Get-Content selftest.log }; exit 1 }
+          Compress-Archive -Path "dist\KiProMonitor.exe" -DestinationPath "KiProMonitor-${{ matrix.name }}.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: KiProMonitor-${{ matrix.name }}
+          path: KiProMonitor-${{ matrix.name }}.zip
+
+      - name: Attach to the release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: KiProMonitor-${{ matrix.name }}.zip

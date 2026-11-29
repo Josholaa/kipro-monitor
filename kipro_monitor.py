@@ -1,0 +1,1220 @@
+#!/usr/bin/env python3
+"""
+Ki Pro Monitor - one status wall for every AJA Ki Pro on the network.
+
+RUN IT
+    As an app:    double-click "Ki Pro Monitor" (Mac) or KiProMonitor.exe (Windows).
+                  Nothing else to install. Settings are kept in your user profile.
+    As a script:  python3 kipro_monitor.py   (Mac / Linux)     py kipro_monitor.py   (Windows)
+                  Needs Python 3.8 or newer. Settings are saved next to this file.
+Then open the address it shows (http://<this-computer>:8080) on any
+phone, tablet or laptop on the same network and tap "Decks" to add units.
+
+WHAT IT DOES
+    Reads each deck over AJA's HTTP control API (the same one the deck's own
+    web page uses). It only ever READS status. It never sends record, stop
+    or any other command to a deck.
+
+ON EACH KI PRO
+    - Static IP on the same subnet as this computer
+    - User Authentication disabled (a web login blocks status reads)
+"""
+import argparse
+import collections
+import json
+import os
+import re
+import socket
+import sys
+import threading
+import time
+import base64
+import html
+import urllib.error
+import urllib.request
+import traceback
+import webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+FROZEN = bool(getattr(sys, "frozen", False))        # True when running as the packaged app
+
+
+def data_dir():
+    """Where settings live: next to the script, or in the user's profile for the packaged app."""
+    if not FROZEN:
+        return HERE
+    if sys.platform == "darwin":
+        base = os.path.expanduser("~/Library/Application Support")
+    elif os.name == "nt":
+        base = os.environ.get("APPDATA") or os.path.expanduser("~")
+    else:
+        base = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    d = os.path.join(base, "KiProMonitor")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+CONFIG_PATH = os.path.join(data_dir(), "kipro_monitor_config.json")
+
+P_TRANSPORT = "eParamID_TransportState"
+P_MEDIA = "eParamID_CurrentMediaAvailable"
+P_CLIP = "eParamID_CurrentClip"
+P_NAME = "eParamID_SysName"
+P_TC = "eParamID_DisplayTimecode"
+P_TTC = "eParamID_TransportTimecode"
+CORE = [P_TRANSPORT, P_MEDIA, P_CLIP, P_NAME]
+
+# Extra read-only parameters picked out of each deck's own parameter list.
+MEDIA_RE = re.compile(r"MediaAvailable|PercentRemain|MediaRemain|PercentFree", re.I)
+ALARM_RE = re.compile(r"Alarm|Warning|DroppedFrame")
+INPUT_RE = re.compile(r"Detect\w*Input\w*Format|Input\w*Detect|Input\w*Status", re.I)
+MAX_EXTRAS = 24
+
+# Status readouts confirmed on a real Ki Pro Ultra. Each is tried on every deck; ones a
+# deck does not have are dropped after three misses. Values are matched by their text.
+#   param: (label, {bad text: (level, message)}, texts that are fine)   None = any other text is bad
+P_INPUT = "eParamID_DetectInputFormat"
+RULES = {
+    P_INPUT: ("Video input", {"no input": ("video", "No video input"), "error": ("video", "Video input error")}, None),
+    "eParamID_TransportRecordAlarm": ("Record alarm", None, {"none", "uninitialized"}),
+    "eParamID_StorageAlarm": ("Storage alarm", None, {"none"}),
+    "eParamID_SelectedSlot": ("Media slot", {"no media": ("crit", "No media in the selected slot")}, None),
+    "eParamID_RecordFormat": ("Record format", {"config error": ("warn", "Record format: config error"),
+                                                "record inhibited": ("warn", "Record inhibited")}, None),
+    "eParamID_MediaState": ("Media state", {"data - lan": ("warn", "In Data-LAN mode, cannot record")}, None),
+}
+# The deck's own alarm flags. Each value is a small coded message: the first field is
+# 1 while the alarm is raised, and it carries the deck's own wording (decoded from a real Ultra).
+#   param: (label, level)   "video" = red while armed, amber otherwise
+FLAGS = {
+    "eParamID_Input_Format_Changed_Alarm": ("Input format changed", "video"),
+    "eParamID_No_Video_Input_Alarm": ("No video input", "video"),
+    "eParamID_Input_Error_Alarm": ("Input error", "video"),
+    "eParamID_Dropped_Frames_Alarm": ("Dropped frames", "video"),
+    "eParamID_Frame_Skipped_Alarm": ("Frame skipped", "video"),
+    "eParamID_Storage_Removed_Alarm": ("Storage removed", "crit"),
+    "eParamID_Fan_Stopped_Alarm": ("Fan stopped", "warn"),
+    "eParamID_Near_Over_Temp_Alarm": ("Near over temperature", "warn"),
+    "eParamID_PS_1_OFF_Alarm": ("Power supply 1 off", "warn"),
+    "eParamID_PS_2_OFF_Alarm": ("Power supply 2 off", "warn"),
+}
+for _n in range(1, 5):          # Ki Pro GO, per channel
+    FLAGS["eParamID_Channel_%d_Format_Changed_Alarm" % _n] = ("Channel %d format changed" % _n, "video")
+    FLAGS["eParamID_Channel_%d_Recording_Failed_Alarm" % _n] = ("Channel %d recording failed" % _n, "crit")
+for _n in range(1, 6):          # Ki Pro GO, per USB port
+    FLAGS["eParamID_Media_Slot_%d_Too_Slow_Alarm" % _n] = ("USB %d too slow" % _n, "video")
+INFO = {}
+
+
+def decode_alarm(b64):
+    """Returns (raised, deck's wording) for a coded alarm value, or None if it can't be read."""
+    if not b64.strip():
+        return (False, "")
+    try:
+        raw = base64.b64decode(b64 + "=" * (-len(b64) % 4))
+    except Exception:
+        return None
+
+    def fields(buf):
+        i, out = 0, []
+        while i < len(buf):
+            tag = shift = 0
+            while True:
+                c = buf[i]; i += 1
+                tag |= (c & 0x7F) << shift; shift += 7
+                if c < 0x80:
+                    break
+            num, wt = tag >> 3, tag & 7
+            if wt == 0:
+                val = shift = 0
+                while True:
+                    c = buf[i]; i += 1
+                    val |= (c & 0x7F) << shift; shift += 7
+                    if c < 0x80:
+                        break
+                out.append((num, val))
+            elif wt == 2:
+                ln = shift = 0
+                while True:
+                    c = buf[i]; i += 1
+                    ln |= (c & 0x7F) << shift; shift += 7
+                    if c < 0x80:
+                        break
+                out.append((num, buf[i:i + ln])); i += ln
+            else:
+                raise ValueError("unexpected field type")
+        return out
+
+    try:
+        top = fields(raw)
+        state = next((v for n, v in top if n == 1 and isinstance(v, int)), None)
+        if state is None:
+            return None
+        texts = []
+        for n, v in top:
+            if n == 3 and isinstance(v, bytes):
+                texts += [v2.decode("utf-8", "replace") for n2, v2 in fields(v) if n2 == 1 and isinstance(v2, bytes)]
+        text = max(texts, key=len) if texts else ""
+        return (state != 0, text)
+    except Exception:
+        return None
+
+
+def known_extras():
+    out = {p: {"label": r[0], "kind": "status"} for p, r in RULES.items()}
+    # Ki Pro GO: four channels, five USB ports (names confirmed on a real GO)
+    for n in range(1, 5):
+        out["eParamID_Channel_%d_InputFormat" % n] = {"label": "Channel %d input" % n, "kind": "input", "n": n}
+        out["eParamID_Ch%dEnable" % n] = {"label": "Channel %d enabled" % n, "kind": "cfg", "n": n}
+    for n in range(1, 6):
+        out["eParamID_Media_Slot_%d_Remaining_Percent" % n] = {"label": "USB %d percent free" % n, "kind": "media", "n": n}
+        out["eParamID_Media_Slot_%d_State" % n] = {"label": "USB %d" % n, "kind": "slot", "n": n}
+        out["eParamID_Media_Slot_%d_Remaining_Capacity" % n] = {"label": "USB %d space free" % n, "kind": "cfg", "n": n}
+    out.update({p: {"label": f[0], "kind": "flag"} for p, f in FLAGS.items()})
+    return out
+BENIGN = {"", "0", "ok", "uninitialized", "off", "none", "no", "normal", "clear", "false", "good",
+          "no alarm", "no alarms", "inactive", "disabled", "n/a", "no warning"}
+HOST_RE = re.compile(r"^[A-Za-z0-9.\-]+(:\d{1,5})?$")
+
+VERSION = "7"
+NOTREC_HOLD = 6.0       # with auto-arm on, a stopped deck alerts after this many seconds (lets a stop-all disarm first)
+PARTIAL_ROLL = 15.0     # auto-arm when most decks have been recording this long, so a deck that never started alerts
+TC_STUCK = 8.0          # recording but timecode frozen this long = alert
+
+DEFAULT_CONFIG = {"poll_seconds": 2, "media_warn_pct": 15, "media_warn_min": 20, "auto_arm": True,
+                  "armed": False, "devices": []}
+AUTO = {"suppress": False, "partial_since": None, "rolling": False}
+
+config_lock = threading.Lock()
+CONFIG = dict(DEFAULT_CONFIG)
+DECKS = {}                     # id -> Deck
+LOG = collections.deque(maxlen=300)
+OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def log(deck, level, msg):
+    LOG.appendleft({"t": time.time(), "deck": deck, "level": level, "msg": msg})
+
+
+def load_config():
+    global CONFIG
+    cfg = dict(DEFAULT_CONFIG)
+    if os.path.exists(CONFIG_PATH):
+        try:
+            with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+                cfg.update(json.load(f))
+        except Exception as e:
+            print("Could not read config, starting empty:", e)
+    cfg["devices"] = [d for d in cfg.get("devices", []) if d.get("host")]
+    CONFIG = cfg
+
+
+def save_config():
+    tmp = CONFIG_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(CONFIG, f, indent=2)
+    os.replace(tmp, CONFIG_PATH)
+
+
+def http_get(host, path, timeout):
+    req = urllib.request.Request("http://%s%s" % (host, path), headers={"Accept": "application/json"})
+    with OPENER.open(req, timeout=timeout) as r:
+        return r.read().decode("utf-8", "replace")
+
+
+def is_mounted(v):
+    st = v["text"].lower()
+    return st.startswith("mounted") or (not st and v["value"] in ("2", "3"))
+
+
+def is_recording(values):
+    tr = values.get(P_TRANSPORT, {})
+    st = (tr.get("text") or "").lower()
+    return "record" in st and "paus" not in st
+
+
+def parse_json(text):
+    try:
+        return json.loads(text)
+    except Exception:
+        return None
+
+
+class NotAKiPro(Exception):
+    pass
+
+
+class Deck:
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.lock = threading.Lock()
+        self.values = {}        # param id -> {"value","text"}
+        self.extras = known_extras()   # param id -> {"label","kind"}
+        self.misses = {}        # param id -> consecutive failures while deck is up
+        self.online = None      # None = not checked yet
+        self.fails = 0
+        self.error = ""
+        self.tc = ""
+        self.scanned = False
+        self.scan_note = ""
+        self.rescan = False
+        self.stop = threading.Event()
+        self.prev_keys = set()
+        self.prev_state = None
+        self.rec_since = None       # when this recording was first seen
+        self.notrec_since = 0.0     # when the deck was last seen to stop
+        self.tc_last = ""
+        self.tc_changed_at = 0.0
+        self.tc_live = False        # timecode has been seen to move on this deck
+        self.media_last = {}        # (drive, unit) -> last reading
+        self.media_hist = {}        # (drive, unit) -> times the reading dropped during this recording
+        self.snapshot = self.build_snapshot()
+
+    # ---- reading the deck -------------------------------------------------
+    def get_param(self, pid):
+        text = http_get(self.cfg["host"], "/config?action=get&paramid=" + pid, 2.5)
+        data = parse_json(text)
+        if isinstance(data, dict) and "value" in data:
+            return {"value": str(data.get("value", "")), "text": str(data.get("value_name", "") or "")}
+        m = re.search(r'"?value"?\s*:\s*"([^"]*)"', text)      # older firmware: loose JSON
+        if m:
+            n = re.search(r'"?value_name"?\s*:\s*"([^"]*)"', text)
+            return {"value": m.group(1), "text": n.group(1) if n else ""}
+        if pid == P_TRANSPORT:
+            raise NotAKiPro()
+        raise KeyError(pid)
+
+    def read(self, pid):
+        """Read one optional parameter; stop asking after repeated misses."""
+        if self.misses.get(pid, 0) >= 3:
+            return
+        try:
+            v = self.get_param(pid)
+            with self.lock:
+                self.values[pid] = v
+            self.misses[pid] = 0
+        except (KeyError, urllib.error.HTTPError):
+            self.misses[pid] = self.misses.get(pid, 0) + 1
+            if self.misses[pid] >= 3:
+                with self.lock:
+                    self.values.pop(pid, None)
+        except Exception:
+            pass                # network hiccup: the heartbeat decides online/offline
+
+    def scan(self):
+        """Ask the deck for its parameter list and pick out media and alarm readouts."""
+        try:
+            text = http_get(self.cfg["host"], "/descriptors", 10)
+        except Exception as e:
+            self.scan_note = "Could not read this deck's parameter list (%s)." % type(e).__name__
+            return
+        items = []
+        data = parse_json(text)
+        if data is not None:                     # JSON list of descriptors
+            stack = [data]
+            while stack:
+                x = stack.pop()
+                if isinstance(x, dict):
+                    if "param_id" in x:
+                        items.append({"id": str(x["param_id"]), "name": str(x.get("param_name") or ""),
+                                      "type": str(x.get("param_type") or ""), "ro": None})
+                    else:
+                        stack.extend(x.values())
+                elif isinstance(x, list):
+                    stack.extend(x)
+        else:                                    # the text page a Ki Pro serves: "Paramid: ... Name: ... Access: ..."
+            plain = html.unescape(re.sub(r"<[^>]+>", "\n", text))
+            for block in re.split(r"(?=Paramid:?\s*eParamID_)", plain):
+                m = re.match(r"Paramid:?\s*(eParamID_\w+)", block)
+                if not m:
+                    continue
+
+                def field(k):
+                    f = re.search(r"\b%s:?[ \t]*\n?[ \t]*([^\n]+)" % k, block)
+                    return f.group(1).strip() if f else ""
+                items.append({"id": m.group(1), "name": field("Name"), "type": field("Type"),
+                              "ro": field("Access").lower().startswith("read only")})
+        found = known_extras()
+        for it in items:
+            pid = it["id"]
+            if pid in CORE or pid == P_TC or pid in found or "protobuf" in it["type"].lower():
+                continue
+            if it["ro"] is False:                # a setting, not a readout
+                continue
+            kind = None
+            if MEDIA_RE.search(pid):
+                kind = "media"
+            elif ALARM_RE.search(pid) and "Play" not in pid and "Suppress" not in pid:
+                kind = "alarm"
+            if kind:
+                found[pid] = {"label": it["name"] or pid.replace("eParamID_", ""), "kind": kind}
+            if len(found) >= MAX_EXTRAS + len(known_extras()):
+                break
+        with self.lock:
+            self.extras = found
+        self.misses = {}
+        self.scanned = True
+        self.scan_note = "" if items else "This deck returned no parameter list."
+
+    def poll(self, cycle):
+        try:
+            v = self.get_param(P_TRANSPORT)
+            with self.lock:
+                self.values[P_TRANSPORT] = v
+            self.fails, self.online, self.error = 0, True, ""
+        except NotAKiPro:
+            self.fails += 1
+            self.error = "Answers, but not like a Ki Pro. Is web login (User Authentication) turned on?"
+        except Exception as e:
+            self.fails += 1
+            self.error = "No response from deck"
+        if self.fails >= 2:
+            self.online = False
+        if self.fails:
+            return
+        for pid in CORE[1:]:
+            self.read(pid)
+        fast = [p for p, x in self.extras.items() if x["kind"] == "input" or p == P_INPUT]
+        for pid in fast + [P_TTC]:                     # loss of video should show within one cycle
+            self.read(pid)
+        if (not self.scanned and cycle % 30 == 0) or self.rescan:
+            self.rescan = False
+            self.scan()
+        if cycle % 4 == 0:
+            for pid in list(self.extras):
+                if pid not in fast:
+                    self.read(pid)
+
+    def note_media(self, key, v, rec, now):
+        if v is None:
+            return
+        last = self.media_last.get(key)
+        self.media_last[key] = v
+        if last is None:
+            return
+        if v > last:                         # drive swapped or cleared
+            self.media_hist.pop(key, None)
+        elif v < last and rec:
+            self.media_hist.setdefault(key, collections.deque(maxlen=30)).append((now, v))
+
+    def track(self):
+        """Remember what changed since the last look: record start/stop, timecode, drive space."""
+        now = time.time()
+        with self.lock:
+            values = dict(self.values)
+            extras = dict(self.extras)
+        rec = is_recording(values)
+        if rec and self.rec_since is None:
+            self.rec_since, self.media_hist, self.tc_changed_at = now, {}, now
+        if not rec and self.rec_since is not None:
+            self.rec_since, self.notrec_since = None, now
+        tc = values.get(P_TTC, {}).get("value") or self.tc
+        if tc != self.tc_last:
+            if self.tc_last:
+                self.tc_live = True
+            self.tc_last, self.tc_changed_at = tc, now
+
+        def num(pid):
+            m = re.search(r"-?\d+(\.\d+)?", values[pid]["value"]) if pid in values else None
+            return float(m.group(0)) if m else None
+
+        slots = {x["n"]: values[p] for p, x in extras.items() if x["kind"] == "slot" and p in values}
+        if slots:
+            for n, sv in slots.items():
+                for unit, pid in (("kb", "eParamID_Media_Slot_%d_Remaining_Capacity" % n),
+                                  ("pct", "eParamID_Media_Slot_%d_Remaining_Percent" % n)):
+                    key = ("USB %d" % n, unit)
+                    if is_mounted(sv):
+                        self.note_media(key, num(pid), rec, now)
+                    else:
+                        self.media_last.pop(key, None)
+                        self.media_hist.pop(key, None)
+        else:
+            self.note_media(("Media", "pct"), num(P_MEDIA), rec, now)
+
+        # a hidden alarm comes back as soon as the deck changes or clears it
+        hidden = self.cfg.get("dismissed")
+        if hidden:
+            gone = [p for p in hidden if p in values and values[p]["value"] != hidden[p]]
+            if gone:
+                with config_lock:
+                    for p in gone:
+                        hidden.pop(p, None)
+                    save_config()
+
+    def run(self):
+        cycle = 0
+        while not self.stop.is_set():
+            t0 = time.time()
+            try:
+                self.poll(cycle)
+                if not self.fails:
+                    self.track()
+                self.evaluate()
+            except Exception as e:           # never let one deck's thread die
+                self.error = "Monitor error: %s" % e
+            cycle += 1
+            self.stop.wait(max(0.3, float(CONFIG.get("poll_seconds", 2)) - (time.time() - t0)))
+
+    def run_timecode(self):
+        """Timecode arrives on the deck's event stream. Best effort; nothing else depends on it."""
+        host = self.cfg["host"]
+        while not self.stop.is_set():
+            try:
+                r = parse_json(http_get(host, "/config?action=connect&configid=0", 3))
+                cid = r.get("connectionid") if isinstance(r, dict) else None
+                if cid is None:
+                    raise ValueError("no connection id")
+                while not self.stop.is_set():
+                    t0 = time.time()
+                    ev = parse_json(http_get(host, "/config?action=wait_for_config_events&configid=0&connectionid=%s" % cid, 40))
+                    if not isinstance(ev, list):
+                        raise ValueError("unexpected event reply")
+                    for e in ev:
+                        if isinstance(e, dict) and e.get("param_id") == P_TC and e.get("str_value"):
+                            self.tc = str(e["str_value"])
+                    self.stop.wait(0.5 if time.time() - t0 < 0.05 else 0.05)
+            except Exception:
+                self.stop.wait(10)
+
+    # ---- turning readings into status -------------------------------------
+    def build_snapshot(self):
+        cfg = self.cfg
+        with self.lock:
+            values = dict(self.values)
+            extras = dict(self.extras)
+        ignore = set(cfg.get("ignore", []))
+        tr = values.get(P_TRANSPORT, {})
+        state = tr.get("text") or (("State " + tr["value"]) if tr.get("value") else "")
+        recording = is_recording(values)
+        now = time.time()
+        alerts = []
+        hidden_n = can_hide = 0
+
+        def pct(v):
+            m = re.search(r"-?\d+(\.\d+)?", v.get("value", "") or v.get("text", ""))
+            return float(m.group(0)) if m else None
+
+        warn = float(CONFIG.get("media_warn_pct", 15))
+        media_alerts = []
+
+        def low_alert(key, what, m):
+            if m is not None and m <= warn:
+                lvl = "crit" if m <= warn / 3.0 else "warn"
+                media_alerts.append({"key": "media-%s-%s" % (key, lvl), "level": lvl, "msg": "%s low: %d%% left" % (what, round(m))})
+
+        slots = {x["n"]: (p, values[p]) for p, x in extras.items() if x["kind"] == "slot" and p in values}
+        if slots:               # Ki Pro GO: one reading per USB port, only mounted ports count
+            media, mounted = None, 0
+            for n in sorted(slots):
+                sp, sv = slots[n]
+                if not is_mounted(sv):
+                    continue
+                mounted += 1
+                pp = "eParamID_Media_Slot_%d_Remaining_Percent" % n
+                if pp in values and pp not in ignore:
+                    c = pct(values[pp])
+                    if c is not None:
+                        media = c if media is None else min(media, c)
+                        low_alert("usb%d" % n, "USB %d" % n, c)
+            if not mounted:
+                media_alerts.append({"key": "nousb", "level": "crit", "msg": "No USB media mounted"})
+        else:                   # Ki Pro Ultra: one reading for the active slot
+            media = pct(values[P_MEDIA]) if P_MEDIA in values else None
+            low_alert("slot", "Media", media)
+
+        # time left on each drive, from how fast it has been filling during this recording
+        eta = None
+        warn_min = float(CONFIG.get("media_warn_min", 20) or 0)
+        if recording:
+            left_by_drive = {}
+            for (drive, unit), hist in self.media_hist.items():
+                if len(hist) < 2 or hist[-1][0] - hist[0][0] < 20:
+                    continue
+                rate = (hist[0][1] - hist[-1][1]) / (hist[-1][0] - hist[0][0])
+                if rate > 0:
+                    left = max(0.0, hist[-1][1] / rate - (now - hist[-1][0]))
+                    left_by_drive[drive] = min(left, left_by_drive.get(drive, left))
+            for drive, left in left_by_drive.items():
+                eta = left if eta is None else min(eta, left)
+                if warn_min and left <= warn_min * 60:
+                    lvl = "crit" if left <= warn_min * 20 else "warn"
+                    media_alerts.append({"key": "eta-%s-%s" % (drive, lvl), "level": lvl,
+                                         "msg": "%s: about %d min left" % (drive, int(left // 60))})
+
+        if self.online is False:
+            alerts.append({"key": "offline", "level": "crit", "msg": self.error or "No response"})
+        elif self.online is None:
+            pass
+        else:
+            if self.fails and self.error.startswith("Answers"):
+                alerts.append({"key": "badreply", "level": "crit", "msg": self.error})
+            hold = NOTREC_HOLD if CONFIG.get("auto_arm", True) else 0
+            if CONFIG.get("armed") and cfg.get("expect", True) and not recording and now - self.notrec_since >= hold:
+                alerts.append({"key": "notrec", "level": "crit", "msg": "Not recording"})
+            if (recording and self.tc_live and cfg.get("tc_check", True) and self.rec_since
+                    and now - max(self.tc_changed_at, self.rec_since) >= TC_STUCK):
+                alerts.append({"key": "tcstuck", "level": "crit", "msg": "Timecode stopped while recording"})
+            alerts.extend(media_alerts)
+            # no video is red while armed on a deck that should be recording, amber otherwise
+            video_level = "crit" if CONFIG.get("armed") and cfg.get("expect", True) else "warn"
+            # coded alarm flags: if most of them read "raised" at once the decode is wrong for
+            # this firmware, so stay quiet rather than cry wolf
+            flags = {p: decode_alarm(values[p]["value"]) for p, x in extras.items() if x["kind"] == "flag" and p in values}
+            raised = [p for p, d in flags.items() if d and d[0]]
+            flags_ok = len(raised) < 5
+            dismissed = cfg.get("dismissed") or {}
+            for p in raised:
+                if flags_ok and p not in ignore:
+                    if dismissed.get(p) == values[p]["value"]:
+                        hidden_n += 1
+                        continue
+                    can_hide += 1
+                    label, lvl = FLAGS[p]
+                    alerts.append({"key": "p:" + p, "level": video_level if lvl == "video" else lvl,
+                                   "msg": flags[p][1] if label.lower() in flags[p][1].lower()
+                                   else (label + (": " + flags[p][1] if flags[p][1] else ""))})
+            for p, x in extras.items():
+                if p in ignore or p not in values or x["kind"] in ("media", "info", "cfg", "slot", "flag"):
+                    continue
+                v = values[p]
+                shown = (v["text"] or v["value"]).strip()
+                low = shown.lower()
+                if p == "eParamID_MediaState" and slots:
+                    continue        # a Ki Pro GO rests in Data-LAN with drives read-only whenever it is idle
+                if p == P_INPUT and not v["text"]:
+                    low = {"0": "no input", "1": "error"}.get(v["value"].strip(), low)
+                if p in RULES:
+                    label, bad, fine = RULES[p]
+                    if bad is not None:
+                        if low not in bad:
+                            continue
+                        lvl, msg = bad[low]
+                    else:
+                        if low in fine or not low:
+                            continue
+                        lvl, msg = "crit", "%s: %s" % (label, shown)
+                    if lvl == "video":
+                        lvl = video_level
+                elif x["kind"] == "input":      # a Ki Pro GO channel
+                    en = values.get("eParamID_Ch%dEnable" % x["n"])
+                    if en and (en["value"].strip() == "0" or en["text"].lower() == "disable"):
+                        continue
+                    if not (v["value"].strip() == "0" or low in ("unknown", "no input", "error")):
+                        continue
+                    lvl, msg = video_level, "No video on channel %d" % x["n"]
+                else:
+                    if v["value"].strip() in ("0", "") or low in BENIGN:
+                        continue
+                    lvl, msg = "warn", "%s: %s" % (x["label"], shown)
+                alerts.append({"key": "p:" + p, "level": lvl, "msg": msg})
+
+        def show(p):
+            if extras[p]["kind"] != "flag":
+                return values[p]["text"] or values[p]["value"]
+            d = decode_alarm(values[p]["value"])
+            if d is None:
+                return "unreadable (%s)" % values[p]["value"][:24]
+            return ("RAISED" + (": " + d[1] if d[1] else "")) if d[0] else "clear"
+
+        params = [{"id": p, "label": extras[p]["label"], "kind": extras[p]["kind"],
+                   "value": show(p) if p in values else None,
+                   "ignored": p in ignore} for p in extras
+                  if extras[p]["kind"] != "cfg" and p in values]
+        level = "crit" if any(a["level"] == "crit" for a in alerts) else ("warn" if alerts else "ok")
+        return {
+            "id": cfg["id"], "name": cfg["name"], "host": cfg["host"], "expect": cfg.get("expect", True),
+            "online": self.online, "state": state if self.online else "", "recording": bool(recording and self.online),
+            "media": media if self.online else None,
+            "clip": values.get(P_CLIP, {}).get("value", "") if self.online else "",
+            "sysname": values.get(P_NAME, {}).get("value", ""),
+            "tc": (values.get(P_TTC, {}).get("value") or self.tc) if self.online else "", "alerts": alerts, "level": level,
+            "params": params, "scan_note": self.scan_note, "scanned": self.scanned,
+            "eta": eta if self.online else None, "hidden": hidden_n, "can_hide": can_hide,
+            "tc_check": cfg.get("tc_check", True),
+        }
+
+    def evaluate(self):
+        snap = self.build_snapshot()
+        name = self.cfg["name"]
+        keys = {a["key"]: a for a in snap["alerts"]}
+        for k in keys.keys() - self.prev_keys:
+            log(name, keys[k]["level"], keys[k]["msg"])
+        for k in self.prev_keys - keys.keys():
+            if k == "offline":
+                log(name, "ok", "Back online")
+            elif k == "notrec":
+                log(name, "ok", "Recording" if snap["recording"] else "Not-recording alert cleared")
+            elif k == "tcstuck":
+                log(name, "ok", "Timecode moving again" if snap["recording"] else "Timecode alert cleared")
+            elif k.startswith("eta-"):
+                log(name, "ok", "Cleared: time-left warning")
+            else:
+                log(name, "ok", "Cleared: " + k.replace("p:eParamID_", "").replace("_", " ").replace("media-", "media low "))
+        if snap["online"] and self.prev_state and snap["state"] and snap["state"] != self.prev_state:
+            log(name, "info", "%s -> %s" % (self.prev_state, snap["state"]))
+        if snap["online"] and snap["state"]:
+            self.prev_state = snap["state"]
+        self.prev_keys = set(keys)
+        self.snapshot = snap
+
+
+def sync_decks():
+    """Start a watcher for every configured deck and stop watchers for removed ones."""
+    wanted = {d["id"]: d for d in CONFIG["devices"]}
+    for did in list(DECKS):
+        if did not in wanted or DECKS[did].cfg["host"] != wanted[did]["host"]:
+            DECKS[did].stop.set()
+            del DECKS[did]
+    for did, d in wanted.items():
+        if did in DECKS:
+            DECKS[did].cfg = d
+        else:
+            deck = Deck(d)
+            DECKS[did] = deck
+            threading.Thread(target=deck.run, daemon=True).start()
+            threading.Thread(target=deck.run_timecode, daemon=True).start()
+
+
+def rolling_decks():
+    decks = [d for d in DECKS.values() if d.cfg.get("expect", True) and d.online is True]
+    return decks, [d for d in decks if d.rec_since is not None]
+
+
+def auto_step():
+    """Arm when the decks roll, disarm when they all stop. Never touches a deck."""
+    now = time.time()
+    if not CONFIG.get("auto_arm", True):
+        AUTO.update(suppress=False, partial_since=None, rolling=False)
+        return
+    decks, rec = rolling_decks()
+    if not decks:
+        return
+    if not rec:
+        AUTO["partial_since"], AUTO["suppress"] = None, False
+        if CONFIG.get("armed") and AUTO["rolling"]:
+            CONFIG["armed"] = False
+            save_config()
+            log("Monitor", "warn", "All decks stopped: disarmed")
+        AUTO["rolling"] = False
+        return
+    if CONFIG.get("armed"):
+        AUTO["rolling"], AUTO["partial_since"] = True, None
+        return
+    if AUTO["suppress"]:
+        return
+    why = None
+    if len(rec) == len(decks):
+        why = "all %d decks recording" % len(decks) if len(decks) > 1 else "deck recording"
+    elif len(rec) * 2 > len(decks):
+        if AUTO["partial_since"] is None:
+            AUTO["partial_since"] = now
+        elif now - AUTO["partial_since"] >= PARTIAL_ROLL:
+            why = "%d of %d decks recording" % (len(rec), len(decks))
+    else:
+        AUTO["partial_since"] = None
+    if why:
+        CONFIG["armed"], AUTO["rolling"], AUTO["partial_since"] = True, True, None
+        save_config()
+        log("Monitor", "info", "Armed automatically: " + why)
+
+
+def supervise():
+    while True:
+        time.sleep(1)
+        try:
+            with config_lock:
+                auto_step()
+        except Exception:
+            pass
+
+
+def set_devices_from_text(text):
+    old = {d["host"]: d for d in CONFIG["devices"]}
+    out, errors, seen = [], [], set()
+    next_id = max([int(d["id"]) for d in CONFIG["devices"]] + [0]) + 1
+    for n, line in enumerate(text.splitlines(), 1):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = [p.strip() for p in re.split(r"[,\t]", line) if p.strip()]
+        host = parts[-1]
+        name = ", ".join(parts[:-1]) if len(parts) > 1 else ""
+        if not HOST_RE.match(host):
+            errors.append("Line %d: \"%s\" is not an IP address or hostname." % (n, host))
+            continue
+        if host in seen:
+            errors.append("Line %d: %s is listed twice." % (n, host))
+            continue
+        seen.add(host)
+        d = dict(old.get(host) or {"id": str(next_id), "host": host, "expect": True, "ignore": []})
+        if host not in old:
+            next_id += 1
+        d["name"] = (name or d.get("name") or "Deck %d" % (len(out) + 1))[:40]
+        out.append(d)
+    if errors:
+        return errors
+    CONFIG["devices"] = out
+    return []
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "KiProMonitor/" + VERSION
+
+    def log_message(self, *a):
+        pass
+
+    def send(self, code, body, ctype="application/json"):
+        data = body if isinstance(body, bytes) else json.dumps(body).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        path = self.path.split("?")[0]
+        if path == "/favicon.ico":
+            self.send(204, b"", "image/x-icon")
+        elif path == "/":
+            self.send(200, PAGE.encode("utf-8"), "text/html; charset=utf-8")
+        elif path == "/api/status":
+            order = [d["id"] for d in CONFIG["devices"]]
+            self.send(200, {
+                "now": time.time(), "armed": bool(CONFIG.get("armed")), "version": VERSION,
+                "auto_arm": bool(CONFIG.get("auto_arm", True)), "auto_held": AUTO["suppress"],
+                "media_warn_pct": CONFIG.get("media_warn_pct", 15),
+                "media_warn_min": CONFIG.get("media_warn_min", 20),
+                "decks": [DECKS[i].snapshot for i in order if i in DECKS],
+                "log": list(LOG)[:80],
+            })
+        else:
+            self.send(404, {"error": "not found"})
+
+    def do_POST(self):
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(min(n, 200000)) or b"{}")
+        except Exception:
+            return self.send(400, {"error": "bad request"})
+        path = self.path.split("?")[0]
+        with config_lock:
+            if path == "/api/devices":
+                errors = set_devices_from_text(str(body.get("text", "")))
+                if errors:
+                    return self.send(400, {"error": " ".join(errors)})
+            elif path == "/api/settings":
+                if "auto_arm" in body:
+                    CONFIG["auto_arm"] = bool(body["auto_arm"])
+                if "armed" in body:
+                    CONFIG["armed"] = bool(body["armed"])
+                    rolling = bool(rolling_decks()[1])
+                    auto = CONFIG.get("auto_arm", True)
+                    AUTO["rolling"] = CONFIG["armed"] and rolling
+                    AUTO["suppress"] = bool(auto and rolling and not CONFIG["armed"])
+                    log("Monitor", "info", "Armed by hand: alert on any deck that is not recording" if CONFIG["armed"]
+                        else ("Disarmed by hand. Auto-arm resumes after all decks stop" if AUTO["suppress"] else "Disarmed"))
+                if "media_warn_min" in body:
+                    try:
+                        CONFIG["media_warn_min"] = max(0, min(600, int(body["media_warn_min"])))
+                    except (TypeError, ValueError):
+                        return self.send(400, {"error": "Minutes-left warning must be a number from 0 to 600."})
+                if "media_warn_pct" in body:
+                    try:
+                        CONFIG["media_warn_pct"] = max(1, min(90, int(body["media_warn_pct"])))
+                    except (TypeError, ValueError):
+                        return self.send(400, {"error": "Media warning must be a number from 1 to 90."})
+            elif path == "/api/deck":
+                d = next((x for x in CONFIG["devices"] if x["id"] == str(body.get("id"))), None)
+                if not d:
+                    return self.send(404, {"error": "That deck is no longer in the list."})
+                if "expect" in body:
+                    d["expect"] = bool(body["expect"])
+                if "ignore" in body and isinstance(body["ignore"], list):
+                    d["ignore"] = [str(p) for p in body["ignore"]][:100]
+                if "tc_check" in body:
+                    d["tc_check"] = bool(body["tc_check"])
+                deck = DECKS.get(d["id"])
+                if body.get("dismiss") and deck:
+                    with deck.lock:
+                        vals = dict(deck.values)
+                    now_raised = {p: vals[p]["value"] for p in FLAGS
+                                  if p in vals and (decode_alarm(vals[p]["value"]) or (False,))[0]}
+                    d["dismissed"] = now_raised
+                    log(d["name"], "info", "%d alarm%s hidden by hand" % (len(now_raised), "" if len(now_raised) == 1 else "s"))
+                if body.get("undismiss"):
+                    d["dismissed"] = {}
+                    log(d["name"], "info", "Hidden alarms shown again")
+                if body.get("rescan") and deck:
+                    deck.rescan = True
+            else:
+                return self.send(404, {"error": "not found"})
+            save_config()
+            sync_decks()
+        self.send(200, {"ok": True})
+
+
+def lan_ip():
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(("10.255.255.255", 1))
+        return s.getsockname()[0]
+    except Exception:
+        return "127.0.0.1"
+    finally:
+        s.close()
+
+
+PAGE = r"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Ki Pro Monitor</title>
+<style>
+:root{
+  --floor:#0e1420; --panel:#18212f; --panel2:#212c3d; --line:#31405a;
+  --text:#eef2f7; --dim:#93a1b8; --tally:#ff3b30; --amber:#ffb224; --safe:#3ddc84; --link:#7ab8ff;
+  --sans: "Avenir Next Condensed","Roboto Condensed","Segoe UI","Helvetica Neue",Arial,sans-serif;
+  --tc: ui-monospace,"SF Mono",Menlo,Consolas,"Roboto Mono",monospace;
+}
+*{box-sizing:border-box}
+html,body{margin:0;background:var(--floor);color:var(--text);font-family:var(--sans);font-size:16px;-webkit-text-size-adjust:100%}
+button{font:inherit;color:inherit;background:var(--panel2);border:1px solid var(--line);border-radius:6px;padding:9px 14px;cursor:pointer;min-height:42px}
+button:focus-visible,textarea:focus-visible,input:focus-visible{outline:2px solid var(--link);outline-offset:2px}
+button.on{background:var(--tally);border-color:var(--tally);color:#fff;font-weight:700}
+button.quiet{background:none}
+header{position:sticky;top:0;z-index:5;background:var(--floor);border-bottom:1px solid var(--line);padding:10px 12px calc(10px);display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+#counts{flex:1 1 180px;font-size:1.05rem;font-weight:600;min-width:0}
+#counts small{display:block;color:var(--dim);font-weight:400;font-size:.85rem}
+#banner{display:none;margin:10px 12px 0;padding:12px 14px;border-radius:6px;background:var(--tally);color:#fff;font-weight:700;font-size:1.1rem;align-items:center;gap:12px;justify-content:space-between}
+#banner.show{display:flex}
+#banner button{background:#fff;color:#7a0d08;border:0;font-weight:700}
+#link{display:none;margin:10px 12px 0;padding:12px 14px;border-radius:6px;background:var(--amber);color:#2a1c00;font-weight:700}
+#wall{display:grid;grid-template-columns:repeat(auto-fill,minmax(158px,1fr));gap:8px;padding:12px}
+.deck{background:var(--panel);border:2px solid var(--line);border-radius:4px;display:flex;flex-direction:column;min-height:132px;cursor:pointer;text-align:left;padding:0;overflow:hidden}
+.deck .body{padding:9px 10px 6px;flex:1;display:flex;flex-direction:column;gap:5px;min-width:0}
+.state{display:flex;align-items:center;gap:7px;font-weight:700;font-size:1.02rem}
+.dot{width:11px;height:11px;border-radius:50%;background:var(--dim);flex:none}
+.rec .dot{background:var(--tally);box-shadow:0 0 8px var(--tally)}
+.tc{font-family:var(--tc);font-size:1.18rem;letter-spacing:.02em;font-variant-numeric:tabular-nums}
+.clip{color:var(--dim);font-size:.85rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.media{display:flex;align-items:center;gap:7px;font-size:.85rem;color:var(--dim)}
+.bar{flex:1;height:7px;background:#0a0f18;border-radius:4px;overflow:hidden}
+.bar i{display:block;height:100%;background:var(--safe)}
+.bar.low i{background:var(--amber)} .bar.out i{background:var(--tally)}
+.note{font-size:.8rem;color:var(--dim)}
+.deck.crit .note,.deck.crit .clip,.deck.crit .media{color:#f3c9c6}
+#ver{color:var(--dim);font-size:.8rem;padding:0 12px 20px}
+.why{font-size:.9rem;font-weight:700;line-height:1.25;overflow-wrap:anywhere}
+/* the name strip is the tally: it carries the deck's alert colour, like a multiviewer label */
+.umd{background:var(--panel2);padding:6px 10px;font-weight:700;font-size:1rem;display:flex;justify-content:space-between;gap:8px;white-space:nowrap}
+.umd{align-items:flex-end}
+.umd span:first-child{white-space:normal;overflow-wrap:anywhere;line-height:1.2}
+.umd span:last-child{color:var(--dim);font-weight:400;font-size:.8rem;font-family:var(--tc)}
+.deck.warn{border-color:var(--amber)} .deck.warn .umd{background:var(--amber);color:#2a1c00} .deck.warn .umd span:last-child{color:#2a1c00}
+.deck.crit{border-color:var(--tally);background:#3a1210} .deck.crit .umd{background:var(--tally);color:#fff} .deck.crit .umd span:last-child{color:#fff}
+.deck.crit.fresh{animation:flash 1s steps(2,jump-none) infinite}
+.deck.wait{opacity:.6}
+@keyframes flash{50%{background:#7a1a15}}
+@media (prefers-reduced-motion:reduce){.deck.crit.fresh{animation:none}}
+#empty{padding:40px 16px;text-align:center;color:var(--dim);font-size:1.1rem}
+section{padding:0 12px 28px}
+h2{font-size:1rem;margin:14px 0 6px;color:var(--dim);font-weight:600}
+#log{font-size:.9rem;line-height:1.5}
+#log div{display:flex;gap:10px;border-top:1px solid #1d2636;padding:3px 0}
+#log time{font-family:var(--tc);color:var(--dim);flex:none}
+#log .crit{color:#ff8a82} #log .warn{color:var(--amber)} #log .ok{color:var(--safe)}
+dialog{background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:8px;width:min(560px,94vw);max-height:88vh;padding:16px}
+dialog::backdrop{background:rgba(0,0,0,.6)}
+dialog h3{margin:0 0 8px;font-size:1.2rem}
+dialog p{color:var(--dim);margin:6px 0 10px;line-height:1.4;font-size:.95rem}
+textarea,input[type=number]{width:100%;background:#0a0f18;color:var(--text);border:1px solid var(--line);border-radius:6px;padding:10px;font-family:var(--tc);font-size:16px}
+textarea{min-height:240px}
+.row{display:flex;gap:8px;justify-content:flex-end;margin-top:12px;flex-wrap:wrap}
+.err{color:#ff8a82;font-weight:600;margin-top:8px}
+label.chk{display:flex;gap:10px;align-items:flex-start;padding:8px 0;border-top:1px solid #253044;line-height:1.3}
+label.chk input{width:20px;height:20px;flex:none;margin-top:1px}
+label.chk small{display:block;color:var(--dim)}
+</style></head><body>
+<header>
+  <div id="counts">Connecting…</div>
+  <button id="arm" aria-pressed="false">Arm</button>
+  <button id="snd" aria-pressed="false">Sound off</button>
+  <button id="edit" class="quiet">Decks</button>
+</header>
+<div id="link">Lost contact with the monitor computer. This screen is not live.</div>
+<div id="banner"><span id="bmsg"></span><button id="ack">Acknowledge</button></div>
+<main id="wall"></main>
+<div id="empty" hidden>No decks yet. Tap Decks and list each Ki Pro's name and IP address.</div>
+<section><h2>Recent events</h2><div id="log"></div></section>
+<div id="ver"></div>
+
+<dialog id="dlgDecks"><h3>Decks and settings</h3>
+  <p>One deck per line: name, then IP address. Tiles appear in this order.</p>
+  <textarea id="txt" spellcheck="false" placeholder="Ultra 1, 192.168.10.101&#10;Ultra 2, 192.168.10.102&#10;GO A, 192.168.10.121"></textarea>
+  <p style="margin-top:12px">Warn when media drops to this percent left:</p>
+  <input id="warn" type="number" min="1" max="90" inputmode="numeric">
+  <p style="margin-top:12px">Warn when a drive has this many minutes of recording left (0 turns this off):</p>
+  <input id="warnmin" type="number" min="0" max="600" inputmode="numeric">
+  <label class="chk" style="margin-top:12px"><input type="checkbox" id="auto"><span>Arm automatically<small>Arms when the decks start recording and disarms when they all stop. A single deck that stops still alerts.</small></span></label>
+  <div class="err" id="err"></div>
+  <div class="row"><button class="quiet" id="cancel">Cancel</button><button id="save">Save</button></div>
+</dialog>
+<dialog id="dlgDeck"><h3 id="dName"></h3><div id="dBody"></div>
+  <div class="row"><button class="quiet" id="rescan">Re-read deck parameters</button><button id="close">Close</button></div>
+</dialog>
+
+<script>
+const $=id=>document.getElementById(id);
+const esc=s=>String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+let S=null, acked=new Set(), soundOn=false, ctx=null, misses=0, openId=null;
+
+async function post(path,body){
+  const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+  const j=await r.json().catch(()=>({}));
+  if(!r.ok) throw new Error(j.error||'Could not save.');
+  return j;
+}
+function critKeys(){const k=[];for(const d of S.decks)for(const a of d.alerts)if(a.level==='crit')k.push(d.id+'|'+a.key);return k;}
+
+function tile(d,fresh){
+  const waiting=d.online===null;
+  const state=waiting?'Checking…':(d.online?(d.state||'Online'):'Offline');
+  const m=d.media, warn=S.media_warn_pct;
+  const mcls=m==null?'':(m<=warn/3?'out':(m<=warn?'low':''));
+  const why=d.alerts.map(a=>esc(a.msg)).join('<br>');
+  const left=d.eta==null?'':(d.eta>=3600?Math.floor(d.eta/3600)+'h '+String(Math.floor(d.eta%3600/60)).padStart(2,'0')+'m':Math.floor(d.eta/60)+' min')+' left';
+  return `<button class="deck ${d.level==='ok'?'':d.level} ${fresh?'fresh':''} ${waiting?'wait':''}" data-id="${esc(d.id)}">
+    <div class="body">
+      <div class="state ${d.recording?'rec':''}"><span class="dot"></span>${esc(d.recording?'REC':state)}</div>
+      ${d.tc?`<div class="tc">${esc(d.tc)}</div>`:''}
+      ${d.clip?`<div class="clip">${esc(d.clip)}</div>`:''}
+      ${m!=null?`<div class="media"><div class="bar ${mcls}"><i style="width:${Math.max(0,Math.min(100,m))}%"></i></div>${Math.round(m)}%</div>`:''}
+      ${left?`<div class="note">${esc(left)}</div>`:''}
+      ${why?`<div class="why">${why}</div>`:''}
+      ${d.hidden?`<div class="note">${d.hidden} alarm${d.hidden===1?'':'s'} hidden</div>`:''}
+    </div>
+    <div class="umd"><span>${esc(d.name)}</span><span>${esc(d.host.replace(/^\d+\.\d+\./,'.'))}</span></div>
+  </button>`;
+}
+
+function render(){
+  const n=S.decks.length, rec=S.decks.filter(d=>d.recording).length, off=S.decks.filter(d=>d.online===false).length;
+  const crit=S.decks.filter(d=>d.level==='crit').length, warn=S.decks.filter(d=>d.level==='warn').length;
+  $('counts').innerHTML=`${rec} of ${n} recording<small>${off?off+' offline, ':''}${crit} alert${crit===1?'':'s'}, ${warn} warning${warn===1?'':'s'}${S.armed?'':(S.auto_held?' (disarmed by hand until all decks stop)':(S.auto_arm?' (will arm when the decks roll)':' (not armed)'))}</small>`;
+  $('ver').textContent='Ki Pro Monitor v'+S.version+'. Watch-only: it never sends a command to a deck.';
+  $('arm').textContent=S.armed?'Armed':'Arm'; $('arm').classList.toggle('on',S.armed); $('arm').setAttribute('aria-pressed',S.armed);
+  const keys=critKeys(); for(const k of [...acked]) if(!keys.includes(k)) acked.delete(k);
+  const fresh=keys.filter(k=>!acked.has(k)); const freshIds=new Set(fresh.map(k=>k.split('|')[0]));
+  $('wall').innerHTML=S.decks.map(d=>tile(d,freshIds.has(d.id))).join('');
+  $('empty').hidden=n>0;
+  $('banner').classList.toggle('show',fresh.length>0);
+  if(fresh.length){const names=S.decks.filter(d=>freshIds.has(d.id)).map(d=>d.name);$('bmsg').textContent=(names.length===1?names[0]+' needs attention':names.length+' decks need attention: '+names.join(', '));}
+  document.title=(crit?`(${crit}) ALERT `:'')+'Ki Pro Monitor';
+  $('log').innerHTML=S.log.map(e=>`<div class="${esc(e.level)}"><time>${new Date(e.t*1000).toLocaleTimeString([], {hour12:false})}</time><span><b>${esc(e.deck)}</b> ${esc(e.msg)}</span></div>`).join('')||'<div>Nothing yet.</div>';
+  if(openId) fillDeck();
+  window._alarm=fresh.length>0;
+}
+
+async function tick(){
+  try{
+    const r=await fetch('/api/status',{cache:'no-store'}); S=await r.json(); misses=0; $('link').style.display='none'; render();
+  }catch(e){ if(++misses>=3){$('link').style.display='block'; window._alarm=true; document.title='(!) NOT LIVE - Ki Pro Monitor';} }
+}
+setInterval(tick,1000); tick();
+
+function beep(){
+  if(!soundOn||!ctx||!window._alarm) return;
+  [0,0.22].forEach(t=>{const o=ctx.createOscillator(),g=ctx.createGain();o.type='square';o.frequency.value=880;
+    g.gain.setValueAtTime(0.0001,ctx.currentTime+t);g.gain.exponentialRampToValueAtTime(0.3,ctx.currentTime+t+0.01);
+    g.gain.exponentialRampToValueAtTime(0.0001,ctx.currentTime+t+0.16);o.connect(g).connect(ctx.destination);o.start(ctx.currentTime+t);o.stop(ctx.currentTime+t+0.18);});
+}
+setInterval(beep,2000);
+$('snd').onclick=()=>{soundOn=!soundOn; if(soundOn){ctx=ctx||new (window.AudioContext||window.webkitAudioContext)(); ctx.resume(); window._alarm_test=true;
+    const o=ctx.createOscillator(),g=ctx.createGain();g.gain.value=0.15;o.frequency.value=660;o.connect(g).connect(ctx.destination);o.start();o.stop(ctx.currentTime+0.12);}
+  $('snd').textContent=soundOn?'Sound on':'Sound off'; $('snd').setAttribute('aria-pressed',soundOn);};
+$('ack').onclick=()=>{critKeys().forEach(k=>acked.add(k)); render();};
+$('arm').onclick=async()=>{ if(!S) return;
+  if(S.armed && !confirm('Disarm? Decks that stop recording will no longer alert.')) return;
+  await post('/api/settings',{armed:!S.armed}).catch(e=>alert(e.message)); tick(); };
+
+$('edit').onclick=()=>{ $('txt').value=(S?S.decks:[]).map(d=>d.name+', '+d.host).join('\n'); $('warn').value=S?S.media_warn_pct:15; $('warnmin').value=S?S.media_warn_min:20; $('auto').checked=S?S.auto_arm:true; $('err').textContent=''; $('dlgDecks').showModal(); };
+$('cancel').onclick=()=>$('dlgDecks').close();
+$('save').onclick=async()=>{ try{ await post('/api/devices',{text:$('txt').value}); await post('/api/settings',{media_warn_pct:$('warn').value,media_warn_min:$('warnmin').value,auto_arm:$('auto').checked}); $('dlgDecks').close(); tick(); }catch(e){ $('err').textContent=e.message; } };
+
+$('wall').onclick=e=>{const b=e.target.closest('.deck'); if(!b) return; openId=b.dataset.id; fillDeck(true); $('dlgDeck').showModal();};
+$('close').onclick=()=>$('dlgDeck').close(); $('dlgDeck').addEventListener('close',()=>openId=null);
+$('rescan').onclick=()=>post('/api/deck',{id:openId,rescan:true}).catch(e=>alert(e.message));
+function fillDeck(force){
+  const d=S.decks.find(x=>x.id===openId); if(!d){$('dlgDeck').close();return;}
+  if(!force && $('dBody').contains(document.activeElement)) return;
+  $('dName').textContent=d.name+'  ('+d.host+')';
+  let h=`<p>${esc(d.online===false?'Offline':(d.state||'Checking…'))}${d.sysname?' · deck calls itself “'+esc(d.sysname)+'”':''}</p>`;
+  h+=`<label class="chk"><input type="checkbox" id="exp" ${d.expect?'checked':''}><span>Alert if this deck is not recording while armed<small>Turn off for a spare or a playback deck.</small></span></label>`;
+  h+=`<label class="chk"><input type="checkbox" id="tcc" ${d.tc_check?'checked':''}><span>Alert if timecode stops while this deck is recording<small>Turn off if this deck's timecode source does not run during a record.</small></span></label>`;
+  if(d.can_hide||d.hidden){ h+='<h2>Alarms left over from earlier</h2><p>Hiding takes the alarms showing now off this tile. Each one comes back by itself if the deck clears it and raises it again.</p><div class="row" style="justify-content:flex-start;margin:0 0 6px">';
+    if(d.can_hide) h+=`<button id="hide">Hide ${d.can_hide} current alarm${d.can_hide===1?'':'s'}</button>`;
+    if(d.hidden) h+=`<button id="unhide" class="quiet">Show ${d.hidden} hidden</button>`;
+    h+='</div>'; }
+  if(d.params.length){ h+='<h2>Readouts found on this deck</h2><p>Untick any that give false alerts, such as an input you are not using.</p>';
+    const what={status:'Alerts on a fault',input:'Alerts on no video',alarm:'Warns when active',media:'Media level',info:'Shown only, never alerts',slot:'Shown only',flag:'Alerts when the deck raises it'};
+    for(const p of d.params) h+=`<label class="chk"><input type="checkbox" class="ign" value="${esc(p.id)}" ${p.ignored?'':'checked'} ${p.kind==='info'?'disabled':''}><span>${esc(p.label)}: <b>${esc(p.value==null?'no reading':p.value)}</b><small>${esc(what[p.kind]||'')} · ${esc(p.id)}</small></span></label>`;
+  } else h+=`<p>${esc(d.scan_note|| (d.scanned?'This deck lists no extra alarm or media readouts.':'Deck parameters have not been read yet.'))}</p>`;
+  $('dBody').innerHTML=h;
+  $('exp').onchange=e=>post('/api/deck',{id:d.id,expect:e.target.checked}).catch(x=>alert(x.message));
+  $('tcc').onchange=e=>post('/api/deck',{id:d.id,tc_check:e.target.checked}).catch(x=>alert(x.message));
+  if($('hide')) $('hide').onclick=()=>post('/api/deck',{id:d.id,dismiss:true}).then(()=>{tick().then(()=>fillDeck(true));}).catch(x=>alert(x.message));
+  if($('unhide')) $('unhide').onclick=()=>post('/api/deck',{id:d.id,undismiss:true}).then(()=>{tick().then(()=>fillDeck(true));}).catch(x=>alert(x.message));
+  document.querySelectorAll('.ign').forEach(c=>c.onchange=()=>{const ig=[...document.querySelectorAll('.ign')].filter(x=>!x.checked&&!x.disabled).map(x=>x.value); post('/api/deck',{id:d.id,ignore:ig}).catch(x=>alert(x.message));});
+}
+</script></body></html>
+"""
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = os.name != "nt"     # on Windows this would let two copies share a port
+
+
+def already_running(port):
+    try:
+        with OPENER.open("http://127.0.0.1:%d/api/status" % port, timeout=1.5) as r:
+            return "version" in json.loads(r.read().decode("utf-8", "replace"))
+    except Exception:
+        return False
+
+
+def run_window(url_local, url_lan, close_after_ms=None):
+    """The small app window: shows the address to open and a Quit button."""
+    import tkinter as tk
+    from tkinter import messagebox
+    root = tk.Tk()
+    root.title("Ki Pro Monitor")
+    root.resizable(False, False)
+
+    def quit_():
+        if close_after_ms or messagebox.askokcancel("Quit Ki Pro Monitor?", "Monitoring and alerts will stop."):
+            root.destroy()
+
+    tk.Label(root, text="Ki Pro Monitor is running", font=("", 16, "bold")).pack(anchor="w", padx=18, pady=(16, 2))
+    tk.Label(root, text="Keep this window open during the show.\nClosing it stops monitoring.",
+             justify="left").pack(anchor="w", padx=18)
+    tk.Label(root, text="On phones and tablets on the same network, open:").pack(anchor="w", padx=18, pady=(14, 4))
+    addr = tk.Entry(root, font=("Menlo" if sys.platform == "darwin" else "Consolas", 15), width=28, justify="center")
+    addr.insert(0, url_lan)
+    addr.configure(state="readonly")
+    addr.pack(padx=18)
+    row = tk.Frame(root)
+    row.pack(fill="x", padx=18, pady=16)
+    tk.Button(row, text="Open monitor", command=lambda: webbrowser.open(url_local)).pack(side="left")
+    tk.Button(row, text="Quit", command=quit_).pack(side="right")
+    tk.Label(root, text="v%s. Watch-only: it never sends a command to a deck." % VERSION).pack(anchor="w", padx=18, pady=(0, 14))
+    root.protocol("WM_DELETE_WINDOW", quit_)
+    if sys.platform == "darwin":
+        root.createcommand("tk::mac::Quit", quit_)
+    if close_after_ms:
+        root.after(close_after_ms, root.destroy)
+    root.mainloop()
+
+
+def tell(msg, error=False):
+    """Say something to the person whether or not there is a terminal."""
+    print(msg)
+    if FROZEN:
+        try:
+            import tkinter as tk
+            from tkinter import messagebox
+            r = tk.Tk()
+            r.withdraw()
+            (messagebox.showerror if error else messagebox.showinfo)("Ki Pro Monitor", msg)
+            r.destroy()
+        except Exception:
+            pass
+
+
+def selftest(gui):
+    """Used by the automated build to prove a packaged copy really starts. Touches no settings."""
+    srv = Server(("127.0.0.1", 0), Handler)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    page = http_get("127.0.0.1:%d" % port, "/", 5)
+    status = json.loads(http_get("127.0.0.1:%d" % port, "/api/status", 5))
+    assert "Ki Pro Monitor" in page, "page did not load"
+    assert status["version"] == VERSION and status["decks"] == [], "status did not load"
+    assert decode_alarm("CAEQAA==") == (True, "") and decode_alarm("CAAQAA==") == (False, ""), "alarm decode"
+    if gui:
+        run_window("http://localhost:%d" % port, "http://192.168.1.32:%d" % port, close_after_ms=1500)
+    srv.shutdown()
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Status wall for AJA Ki Pro recorders. Watch-only.")
+    ap.add_argument("--port", type=int, default=8080)
+    ap.add_argument("--window", action="store_true", help="show the small app window (default in the packaged app)")
+    ap.add_argument("--no-window", action="store_true", help="run in the terminal only")
+    ap.add_argument("--no-browser", action="store_true", help="do not open the monitor page at start")
+    ap.add_argument("--selftest", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("--gui", action="store_true", help=argparse.SUPPRESS)
+    args = ap.parse_known_args()[0]
+
+    if args.selftest:
+        try:
+            selftest(args.gui)
+        except BaseException:
+            out = os.environ.get("KIPRO_SELFTEST_LOG")
+            if out:
+                with open(out, "w", encoding="utf-8") as f:
+                    f.write(traceback.format_exc())
+            traceback.print_exc()
+            os._exit(1)
+        print("selftest ok")
+        os._exit(0)
+
+    window = (FROZEN or args.window) and not args.no_window
+    srv = None
+    for port in range(args.port, args.port + 10):
+        if already_running(port):
+            if not args.no_browser:
+                webbrowser.open("http://localhost:%d" % port)
+            tell("Ki Pro Monitor is already running on this computer. Opening it in your browser.")
+            return
+        try:
+            srv = Server(("0.0.0.0", port), Handler)
+            break
+        except OSError:
+            continue
+    if srv is None:
+        tell("Could not start: ports %d to %d are all in use on this computer." % (args.port, args.port + 9), error=True)
+        sys.exit(1)
+
+    load_config()
+    if CONFIG.get("auto_arm", True):
+        CONFIG["armed"] = False          # auto-arm decides once it sees what the decks are doing
+    sync_decks()
+    threading.Thread(target=supervise, daemon=True).start()
+    url_local = "http://localhost:%d" % port
+    url_lan = "http://%s:%d" % (lan_ip(), port)
+    print("Ki Pro Monitor v%s is running. Leave this window open." % VERSION)
+    print("  On this computer:   " + url_local)
+    print("  Phones and tablets: " + url_lan)
+    if FROZEN and not args.no_browser:
+        threading.Timer(0.8, lambda: webbrowser.open(url_local)).start()
+    if window:
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            run_window(url_local, url_lan)
+            return
+        except Exception:
+            traceback.print_exc()        # no window toolkit: keep monitoring without one
+            while True:
+                time.sleep(3600)
+    print("Press Ctrl+C to stop.")
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        print("\nStopped.")
+
+
+if __name__ == "__main__":
+    main()
