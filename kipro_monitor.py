@@ -69,7 +69,7 @@ CORE = [P_TRANSPORT, P_MEDIA, P_CLIP, P_NAME]
 MEDIA_RE = re.compile(r"MediaAvailable|PercentRemain|MediaRemain|PercentFree", re.I)
 ALARM_RE = re.compile(r"Alarm|Warning|DroppedFrame")
 INPUT_RE = re.compile(r"Detect\w*Input\w*Format|Input\w*Detect|Input\w*Status", re.I)
-MAX_EXTRAS = 24
+MAX_EXTRAS = 40
 
 # Status readouts confirmed on a real Ki Pro Ultra. Each is tried on every deck; ones a
 # deck does not have are dropped after three misses. Values are matched by their text.
@@ -104,6 +104,43 @@ for _n in range(1, 5):          # Ki Pro GO, per channel
     FLAGS["eParamID_Channel_%d_Recording_Failed_Alarm" % _n] = ("Channel %d recording failed" % _n, "crit")
 for _n in range(1, 6):          # Ki Pro GO, per USB port
     FLAGS["eParamID_Media_Slot_%d_Too_Slow_Alarm" % _n] = ("USB %d too slow" % _n, "video")
+    FLAGS["eParamID_Media_Slot_%d_Unformatted_Alarm" % _n] = ("USB %d unformatted" % _n, "crit")
+    FLAGS["eParamID_Media_Slot_%d_Unsupported_Alarm" % _n] = ("USB %d unsupported" % _n, "crit")
+    FLAGS["eParamID_Media_Slot_%d_Full_Alarm" % _n] = ("USB %d full" % _n, "crit")
+    FLAGS["eParamID_Media_Slot_%d_Removed_Alarm" % _n] = ("USB %d removed" % _n, "crit")
+for _id, _label, _lvl in (          # names taken from a real Ultra's and a real GO's parameter lists
+    ("Media_Unformatted", "Media unformatted", "crit"),
+    ("Media_Damaged", "Media damaged, back up and reformat", "crit"),
+    ("Unsupported_Media", "Unsupported media", "crit"),
+    ("Unsupported_Media_4KP60HQ", "Media unsupported for this format", "crit"),
+    ("Media_Full", "Media full", "crit"),
+    ("Format_Error", "Format error", "crit"),
+    ("No_Media_Installed", "No media installed", "crit"),
+    ("HW_Error", "Hardware error", "crit"),
+    ("SW_Error", "Software error", "crit"),
+    ("Rollover_Media_Unformatted", "Rollover media unformatted", "warn"),
+    ("Rollover_Media_Full", "Rollover media full", "warn"),
+    ("Rollover_Unsupported_Media_4KP60HQ", "Rollover media unsupported", "warn"),
+    ("Record_Format", "Record format", "warn"),
+    ("Record_Inhibited", "Record inhibited", "warn"),
+    ("ProRes_MultiChnl_Record_Format", "Invalid multi-channel record format", "warn"),
+    ("Genlock_Missing", "Genlock missing", "warn"),
+    ("Genlock_Mismatch", "Genlock mismatch", "warn"),
+    ("AV_Mismatch", "A/V mismatch", "warn"),
+    ("Output_Error", "Output error", "warn"),
+    ("Near_Under_Volt", "Near under voltage", "warn"),
+    ("Near_Over_Volt", "Near over voltage", "warn"),
+    ("Safe_Boot_Mode", "Safe boot mode", "warn"),
+    ("Invalid_Selection", "Invalid selection", "warn"),
+    ("Too_Many_Recordings_To_Port", "Too many recordings on one port", "warn"),
+    ("Recording_Will_End", "Recording will end", "warn"),
+    ("Recording_Minutes_Max_Reached", "Recording time limit reached", "warn"),
+):
+    FLAGS["eParamID_%s_Alarm" % _id] = (_label, _lvl)
+# an alarm that only repeats something another readout already reports
+SAME_AS = {"p:eParamID_No_Media_Installed_Alarm": "p:eParamID_SelectedSlot",
+           "p:eParamID_Record_Inhibited_Alarm": "p:eParamID_RecordFormat",
+           "p:eParamID_Record_Format_Alarm": "p:eParamID_RecordFormat"}
 INFO = {}
 
 
@@ -177,7 +214,7 @@ BENIGN = {"", "0", "ok", "uninitialized", "off", "none", "no", "normal", "clear"
           "no alarm", "no alarms", "inactive", "disabled", "n/a", "no warning"}
 HOST_RE = re.compile(r"^[A-Za-z0-9.\-]+(:\d{1,5})?$")
 
-VERSION = "7"
+VERSION = "8"
 NOTREC_HOLD = 6.0       # with auto-arm on, a stopped deck alerts after this many seconds (lets a stop-all disarm first)
 PARTIAL_ROLL = 15.0     # auto-arm when most decks have been recording this long, so a deck that never started alerts
 TC_STUCK = 8.0          # recording but timecode frozen this long = alert
@@ -381,10 +418,10 @@ class Deck:
         if (not self.scanned and cycle % 30 == 0) or self.rescan:
             self.rescan = False
             self.scan()
-        if cycle % 4 == 0:
-            for pid in list(self.extras):
-                if pid not in fast:
-                    self.read(pid)
+        slow = [p for p in self.extras if p not in fast]
+        for i, pid in enumerate(slow):      # the rest in four slices, so each is read every fourth cycle
+            if cycle == 0 or i % 4 == cycle % 4:
+                self.read(pid)
 
     def note_media(self, key, v, rec, now):
         if v is None:
@@ -510,6 +547,8 @@ class Deck:
             for n in sorted(slots):
                 sp, sv = slots[n]
                 if not is_mounted(sv):
+                    if (sv["text"].lower() == "error" or (not sv["text"] and sv["value"] == "9")) and sp not in ignore:
+                        media_alerts.append({"key": "sloterr-%d" % n, "level": "crit", "msg": "USB %d: media error" % n})
                     continue
                 mounted += 1
                 pp = "eParamID_Media_Slot_%d_Remaining_Percent" % n
@@ -563,7 +602,7 @@ class Deck:
             # this firmware, so stay quiet rather than cry wolf
             flags = {p: decode_alarm(values[p]["value"]) for p, x in extras.items() if x["kind"] == "flag" and p in values}
             raised = [p for p, d in flags.items() if d and d[0]]
-            flags_ok = len(raised) < 5
+            flags_ok = not (len(raised) >= 6 and len(raised) * 2 > len(flags))
             dismissed = cfg.get("dismissed") or {}
             for p in raised:
                 if flags_ok and p not in ignore:
@@ -573,7 +612,7 @@ class Deck:
                     can_hide += 1
                     label, lvl = FLAGS[p]
                     alerts.append({"key": "p:" + p, "level": video_level if lvl == "video" else lvl,
-                                   "msg": flags[p][1] if label.lower() in flags[p][1].lower()
+                                   "msg": flags[p][1] if all(w in flags[p][1].lower() for w in label.lower().split())
                                    else (label + (": " + flags[p][1] if flags[p][1] else ""))})
             for p, x in extras.items():
                 if p in ignore or p not in values or x["kind"] in ("media", "info", "cfg", "slot", "flag"):
@@ -609,6 +648,8 @@ class Deck:
                         continue
                     lvl, msg = "warn", "%s: %s" % (x["label"], shown)
                 alerts.append({"key": "p:" + p, "level": lvl, "msg": msg})
+            have = {a["key"] for a in alerts}
+            alerts = [a for a in alerts if SAME_AS.get(a["key"]) not in have]
 
         def show(p):
             if extras[p]["kind"] != "flag":
@@ -870,70 +911,78 @@ def lan_ip():
 PAGE = r"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#fbfaf8" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0e0c0b" media="(prefers-color-scheme: dark)">
 <title>Ki Pro Monitor</title>
 <style>
 :root{
-  --floor:#0e1420; --panel:#18212f; --panel2:#212c3d; --line:#31405a;
-  --text:#eef2f7; --dim:#93a1b8; --tally:#ff3b30; --amber:#ffb224; --safe:#3ddc84; --link:#7ab8ff;
-  --sans: "Avenir Next Condensed","Roboto Condensed","Segoe UI","Helvetica Neue",Arial,sans-serif;
-  --tc: ui-monospace,"SF Mono",Menlo,Consolas,"Roboto Mono",monospace;
+  color-scheme:light dark;
+  --bg:#fbfaf8; --text:#1c1a17; --dim:#6d6559; --box:#f2efe9; --box2:#e9e5dc; --line:#e3ded4; --field:#ffffff;
+  --red:#c2311d; --red-text:#b02a17; --red-bg:#fbe7e2; --red-flash:#f4c9bf;
+  --amber:#f0b429; --amber-ink:#3b2a00; --amber-text:#8a5a00; --green:#2f8a4a;
+  --sans:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;
+  --mono:ui-monospace,"SF Mono",Menlo,Consolas,monospace;
 }
+@media (prefers-color-scheme:dark){:root{
+  --bg:#0e0c0b; --text:#f8f5ef; --dim:#a59c8f; --box:#1d1a17; --box2:#26221e; --line:#302b25; --field:#141210;
+  --red:#d8432f; --red-text:#f0806e; --red-bg:#2b1410; --red-flash:#4a1c15;
+  --amber:#e8ad32; --amber-ink:#2a1c00; --amber-text:#e8ad32; --green:#62b874;
+}}
 *{box-sizing:border-box}
-html,body{margin:0;background:var(--floor);color:var(--text);font-family:var(--sans);font-size:16px;-webkit-text-size-adjust:100%}
-button{font:inherit;color:inherit;background:var(--panel2);border:1px solid var(--line);border-radius:6px;padding:9px 14px;cursor:pointer;min-height:42px}
-button:focus-visible,textarea:focus-visible,input:focus-visible{outline:2px solid var(--link);outline-offset:2px}
-button.on{background:var(--tally);border-color:var(--tally);color:#fff;font-weight:700}
+html,body{margin:0;background:var(--bg);color:var(--text);font:16px/1.4 var(--sans);-webkit-text-size-adjust:100%}
+button{font:inherit;color:inherit;background:var(--box);border:1px solid var(--line);border-radius:6px;padding:9px 14px;cursor:pointer;min-height:42px}
+button:focus-visible,textarea:focus-visible,input:focus-visible{outline:2px solid var(--text);outline-offset:2px}
+button.on{background:var(--red);border-color:var(--red);color:#fff;font-weight:700}
 button.quiet{background:none}
-header{position:sticky;top:0;z-index:5;background:var(--floor);border-bottom:1px solid var(--line);padding:10px 12px calc(10px);display:flex;flex-wrap:wrap;gap:8px;align-items:center}
-#counts{flex:1 1 180px;font-size:1.05rem;font-weight:600;min-width:0}
-#counts small{display:block;color:var(--dim);font-weight:400;font-size:.85rem}
-#banner{display:none;margin:10px 12px 0;padding:12px 14px;border-radius:6px;background:var(--tally);color:#fff;font-weight:700;font-size:1.1rem;align-items:center;gap:12px;justify-content:space-between}
+input[type=checkbox]{accent-color:var(--text)}
+header{position:sticky;top:0;z-index:5;background:var(--bg);border-bottom:1px solid var(--line);padding:12px;display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+#counts{flex:1 1 180px;font-size:1.2rem;font-weight:700;letter-spacing:-.02em;min-width:0}
+#counts small{display:block;color:var(--dim);font-weight:400;font-size:.875rem;letter-spacing:0}
+#banner{display:none;margin:12px 12px 0;padding:12px 14px;border-radius:6px;background:var(--red);color:#fff;font-weight:700;font-size:1.05rem;align-items:center;gap:12px;justify-content:space-between}
 #banner.show{display:flex}
-#banner button{background:#fff;color:#7a0d08;border:0;font-weight:700}
-#link{display:none;margin:10px 12px 0;padding:12px 14px;border-radius:6px;background:var(--amber);color:#2a1c00;font-weight:700}
-#wall{display:grid;grid-template-columns:repeat(auto-fill,minmax(158px,1fr));gap:8px;padding:12px}
-.deck{background:var(--panel);border:2px solid var(--line);border-radius:4px;display:flex;flex-direction:column;min-height:132px;cursor:pointer;text-align:left;padding:0;overflow:hidden}
-.deck .body{padding:9px 10px 6px;flex:1;display:flex;flex-direction:column;gap:5px;min-width:0}
-.state{display:flex;align-items:center;gap:7px;font-weight:700;font-size:1.02rem}
-.dot{width:11px;height:11px;border-radius:50%;background:var(--dim);flex:none}
-.rec .dot{background:var(--tally);box-shadow:0 0 8px var(--tally)}
-.tc{font-family:var(--tc);font-size:1.18rem;letter-spacing:.02em;font-variant-numeric:tabular-nums}
+#banner button{background:#fff;color:#8f2212;border:0;font-weight:700}
+#link{display:none;margin:12px 12px 0;padding:12px 14px;border-radius:6px;background:var(--amber);color:var(--amber-ink);font-weight:700}
+#wall{display:grid;grid-template-columns:repeat(auto-fill,minmax(158px,1fr));gap:10px;padding:12px}
+.deck{background:var(--box);border:2px solid var(--line);border-radius:6px;display:flex;flex-direction:column;min-height:132px;cursor:pointer;text-align:left;padding:0;overflow:hidden}
+.deck .body{padding:10px 11px 7px;flex:1;display:flex;flex-direction:column;gap:5px;min-width:0}
+.state{display:flex;align-items:center;gap:7px;font-weight:700}
+.dot{width:10px;height:10px;border-radius:50%;background:var(--dim);flex:none}
+.rec .dot{background:var(--red)}
+.tc{font-size:1.25rem;font-weight:600;letter-spacing:-.01em;font-variant-numeric:tabular-nums}
 .clip{color:var(--dim);font-size:.85rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.media{display:flex;align-items:center;gap:7px;font-size:.85rem;color:var(--dim)}
-.bar{flex:1;height:7px;background:#0a0f18;border-radius:4px;overflow:hidden}
-.bar i{display:block;height:100%;background:var(--safe)}
-.bar.low i{background:var(--amber)} .bar.out i{background:var(--tally)}
+.media{display:flex;align-items:center;gap:7px;font-size:.85rem;color:var(--dim);font-variant-numeric:tabular-nums}
+.bar{flex:1;height:6px;background:var(--line);border-radius:3px;overflow:hidden}
+.bar i{display:block;height:100%;background:var(--green)}
+.bar.low i{background:var(--amber)} .bar.out i{background:var(--red)}
 .note{font-size:.8rem;color:var(--dim)}
-.deck.crit .note,.deck.crit .clip,.deck.crit .media{color:#f3c9c6}
-#ver{color:var(--dim);font-size:.8rem;padding:0 12px 20px}
 .why{font-size:.9rem;font-weight:700;line-height:1.25;overflow-wrap:anywhere}
-/* the name strip is the tally: it carries the deck's alert colour, like a multiviewer label */
-.umd{background:var(--panel2);padding:6px 10px;font-weight:700;font-size:1rem;display:flex;justify-content:space-between;gap:8px;white-space:nowrap}
-.umd{align-items:flex-end}
-.umd span:first-child{white-space:normal;overflow-wrap:anywhere;line-height:1.2}
-.umd span:last-child{color:var(--dim);font-weight:400;font-size:.8rem;font-family:var(--tc)}
-.deck.warn{border-color:var(--amber)} .deck.warn .umd{background:var(--amber);color:#2a1c00} .deck.warn .umd span:last-child{color:#2a1c00}
-.deck.crit{border-color:var(--tally);background:#3a1210} .deck.crit .umd{background:var(--tally);color:#fff} .deck.crit .umd span:last-child{color:#fff}
+/* the name strip carries the deck's alert colour */
+.umd{background:var(--box2);border-top:1px solid var(--line);padding:7px 11px;font-weight:700;display:flex;justify-content:space-between;align-items:flex-end;gap:8px}
+.umd span:first-child{overflow-wrap:anywhere;line-height:1.2}
+.umd span:last-child{color:var(--dim);font-weight:400;font-size:.8rem;font-variant-numeric:tabular-nums;white-space:nowrap}
+.deck.warn{border-color:var(--amber)} .deck.warn .umd{background:var(--amber);border-color:var(--amber);color:var(--amber-ink)} .deck.warn .umd span:last-child{color:var(--amber-ink)}
+.deck.crit{border-color:var(--red);background:var(--red-bg)} .deck.crit .umd{background:var(--red);border-color:var(--red);color:#fff} .deck.crit .umd span:last-child{color:#fff}
 .deck.crit.fresh{animation:flash 1s steps(2,jump-none) infinite}
 .deck.wait{opacity:.6}
-@keyframes flash{50%{background:#7a1a15}}
+@keyframes flash{50%{background:var(--red-flash)}}
 @media (prefers-reduced-motion:reduce){.deck.crit.fresh{animation:none}}
-#empty{padding:40px 16px;text-align:center;color:var(--dim);font-size:1.1rem}
-section{padding:0 12px 28px}
-h2{font-size:1rem;margin:14px 0 6px;color:var(--dim);font-weight:600}
+#empty{padding:40px 16px;text-align:center;color:var(--dim);font-size:1.05rem}
+section{padding:0 12px 24px}
+h2{font-size:1.05rem;margin:18px 0 6px;letter-spacing:-.01em}
 #log{font-size:.9rem;line-height:1.5}
-#log div{display:flex;gap:10px;border-top:1px solid #1d2636;padding:3px 0}
-#log time{font-family:var(--tc);color:var(--dim);flex:none}
-#log .crit{color:#ff8a82} #log .warn{color:var(--amber)} #log .ok{color:var(--safe)}
-dialog{background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:8px;width:min(560px,94vw);max-height:88vh;padding:16px}
-dialog::backdrop{background:rgba(0,0,0,.6)}
-dialog h3{margin:0 0 8px;font-size:1.2rem}
-dialog p{color:var(--dim);margin:6px 0 10px;line-height:1.4;font-size:.95rem}
-textarea,input[type=number]{width:100%;background:#0a0f18;color:var(--text);border:1px solid var(--line);border-radius:6px;padding:10px;font-family:var(--tc);font-size:16px}
+#log div{display:flex;gap:10px;border-top:1px solid var(--line);padding:4px 0}
+#log time{color:var(--dim);flex:none;font-variant-numeric:tabular-nums}
+#log .crit{color:var(--red-text)} #log .warn{color:var(--amber-text)} #log .ok{color:var(--green)}
+#ver{color:var(--dim);font-size:.8rem;padding:0 12px 24px}
+dialog{background:var(--bg);color:var(--text);border:1px solid var(--line);border-radius:6px;width:min(560px,94vw);max-height:88vh;padding:18px}
+dialog::backdrop{background:rgba(14,12,11,.6)}
+dialog h3{margin:0 0 8px;font-size:1.25rem;letter-spacing:-.02em}
+dialog p{color:var(--dim);margin:6px 0 10px;font-size:.95rem}
+textarea,input[type=number]{width:100%;background:var(--field);color:var(--text);border:1px solid var(--line);border-radius:6px;padding:10px;font-family:var(--mono);font-size:16px}
 textarea{min-height:240px}
 .row{display:flex;gap:8px;justify-content:flex-end;margin-top:12px;flex-wrap:wrap}
-.err{color:#ff8a82;font-weight:600;margin-top:8px}
-label.chk{display:flex;gap:10px;align-items:flex-start;padding:8px 0;border-top:1px solid #253044;line-height:1.3}
+.err{color:var(--red-text);font-weight:600;margin-top:8px}
+label.chk{display:flex;gap:10px;align-items:flex-start;padding:9px 0;border-top:1px solid var(--line);line-height:1.3}
 label.chk input{width:20px;height:20px;flex:none;margin-top:1px}
 label.chk small{display:block;color:var(--dim)}
 </style></head><body>
