@@ -3,7 +3,6 @@ name: Build apps
 on:
   push:
     branches: [main]
-    tags: ["v*"]
   workflow_dispatch:
 
 permissions:
@@ -55,8 +54,31 @@ jobs:
           name: KiProMonitor-${{ matrix.name }}
           path: KiProMonitor-${{ matrix.name }}.zip
 
-      - name: Attach to the release
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+  # One release per version number in kipro_monitor.py. Rebuilding the same version replaces its files.
+  release:
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        run: echo "n=$(sed -n 's/^VERSION = "\([0-9]*\)"/\1/p' kipro_monitor.py)" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@v4
         with:
-          files: KiProMonitor-${{ matrix.name }}.zip
+          path: out
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.v.outputs.n }}
+          name: Ki Pro Monitor v${{ steps.v.outputs.n }}
+          target_commitish: ${{ github.sha }}
+          files: out/*.zip
+          body: |
+            Double-click apps for Mac and Windows. Watch-only: it never sends a command to a deck.
+
+            - **Mac with an Apple chip (M1 or newer):** KiProMonitor-mac-apple-silicon.zip
+            - **Mac with an Intel chip:** KiProMonitor-mac-intel.zip
+            - **Windows:** KiProMonitor-windows.zip
+
+            Unzip, then double-click. These builds are not signed, so the first launch needs one extra step:
+            on a Mac, System Settings > Privacy & Security > Open Anyway; on Windows, More info > Run anyway.

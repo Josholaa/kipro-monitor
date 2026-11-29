@@ -17,5 +17,5 @@ On each Ki Pro: a static IP on the same subnet, and User Authentication disabled
 
 ## Build
 
-Every push to `main` builds and self-tests the Mac and Windows apps (see Actions). Pushing a tag like `v7`
-attaches them to a release. `python3 kipro_monitor.py` still runs it as a plain script.
+Every push to `main` builds and self-tests the Mac and Windows apps, then publishes them as the release for the
+version number set in `kipro_monitor.py`. `python3 kipro_monitor.py` still runs it as a plain script.
