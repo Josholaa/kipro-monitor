@@ -206,6 +206,10 @@ def known_extras():
     for n in range(1, 5):
         out["eParamID_Channel_%d_InputFormat" % n] = {"label": "Channel %d input" % n, "kind": "input", "n": n}
         out["eParamID_Ch%dEnable" % n] = {"label": "Channel %d enabled" % n, "kind": "cfg", "n": n}
+        for part in ("Encode_Profile", "Encode_BitDepth", "Chroma_Subsampling"):
+            out["eParamID_Channel_%d_%s" % (n, part)] = {"label": "Channel %d %s" % (n, part), "kind": "cfg", "n": n}
+    for pid in ("eParamID_EncodeType", "eParamID_FileFormat", "eParamID_FileType"):     # what is being recorded
+        out[pid] = {"label": pid, "kind": "cfg"}
     for n in range(1, 6):
         out["eParamID_Media_Slot_%d_Remaining_Percent" % n] = {"label": "USB %d percent free" % n, "kind": "media", "n": n}
         out["eParamID_Media_Slot_%d_State" % n] = {"label": "USB %d" % n, "kind": "slot", "n": n}
@@ -216,7 +220,7 @@ BENIGN = {"", "0", "ok", "uninitialized", "off", "none", "no", "normal", "clear"
           "no alarm", "no alarms", "inactive", "disabled", "n/a", "no warning"}
 HOST_RE = re.compile(r"^[A-Za-z0-9.\-]+(:\d{1,5})?$")
 
-VERSION = "9"
+VERSION = "10"
 NOTREC_HOLD = 6.0       # with auto-arm on, a stopped deck alerts after this many seconds (lets a stop-all disarm first)
 PARTIAL_ROLL = 15.0     # auto-arm when most decks have been recording this long, so a deck that never started alerts
 TC_STUCK = 8.0          # recording but timecode frozen this long = alert
@@ -663,6 +667,38 @@ class Deck:
                 return "unreadable (%s)" % values[p]["value"][:24]
             return ("RAISED" + (": " + d[1] if d[1] else "")) if d[0] else "clear"
 
+        # what the deck is recording: resolution and frame rate, then codec and file type
+        def txt(pid):
+            v = values.get(pid)
+            return (v["text"] or v["value"]).strip() if v else ""
+
+        not_a_format = ("", "unknown", "no input", "error", "config error", "record inhibited")
+        fmt, fmt_in, codec = txt("eParamID_RecordFormat"), "", ""
+        if fmt.lower() in not_a_format:
+            fmt = ""
+        if slots:                                   # Ki Pro GO: each channel has its own input
+            on = [n for n in range(1, 5) if not ((values.get("eParamID_Ch%dEnable" % n) or {}).get("value", "").strip() == "0"
+                                                 or (values.get("eParamID_Ch%dEnable" % n) or {}).get("text", "").lower() == "disable")]
+            chans = [(n, txt("eParamID_Channel_%d_InputFormat" % n)) for n in on]
+            chans = [(n, f) for n, f in chans if f.lower() not in not_a_format]
+            kinds = {f for _, f in chans}
+            if len(kinds) > 1:
+                fmt = ", ".join("Ch%d %s" % c for c in chans)
+            elif kinds and not fmt:
+                fmt = kinds.pop()
+            parts = [txt("eParamID_FileType")]
+            for part in ("Encode_Profile", "Encode_BitDepth", "Chroma_Subsampling"):
+                seen = {txt("eParamID_Channel_%d_%s" % (n, part)) for n in on} - {""}
+                parts.append(seen.pop() if len(seen) == 1 else ("mixed" if seen else ""))
+            if parts[2] and parts[3] and "mixed" not in parts[2:]:
+                parts[2:] = [parts[2] + " " + parts[3]]
+            codec = ", ".join(x for x in parts if x)
+        else:                                       # Ki Pro Ultra
+            detected = txt(P_INPUT)
+            if detected.lower() not in not_a_format and detected != fmt:
+                fmt_in = detected
+            codec = ", ".join(x for x in (txt("eParamID_EncodeType"), txt("eParamID_FileFormat")) if x)
+
         params = [{"id": p, "label": extras[p]["label"], "kind": extras[p]["kind"],
                    "value": show(p) if p in values else None,
                    "ignored": p in ignore} for p in extras
@@ -678,6 +714,8 @@ class Deck:
             "params": params, "scan_note": self.scan_note, "scanned": self.scanned,
             "eta": eta if self.online else None, "hidden": hidden_n, "can_hide": can_hide,
             "tc_check": cfg.get("tc_check", True),
+            "format": fmt if self.online else "", "format_in": fmt_in if self.online else "",
+            "codec": codec if self.online else "",
         }
 
     def evaluate(self):
@@ -1040,6 +1078,8 @@ header{position:sticky;top:0;z-index:5;background:var(--bg);border-bottom:1px so
 .bar i{display:block;height:100%;background:var(--green)}
 .bar.low i{background:var(--amber)} .bar.out i{background:var(--red)}
 .note{font-size:.8rem;color:var(--dim)}
+.fmt{font-size:.88rem;font-weight:600;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.codec{font-size:.8rem;color:var(--dim);overflow-wrap:anywhere}
 .why{font-size:.9rem;font-weight:700;line-height:1.25;overflow-wrap:anywhere}
 /* the name strip carries the deck's alert colour */
 .umd{background:var(--box2);border-top:1px solid var(--line);padding:7px 11px;font-weight:700;display:flex;justify-content:space-between;align-items:flex-end;gap:8px}
@@ -1123,7 +1163,7 @@ html[data-look=table]{--bg:#fff; --text:#111; --dim:#666; --box:#f3f3f3; --line:
   --amber:#e8ad32; --amber-ink:#2a1c00; --amber-text:#e8ad32; --amber-bg:#2a2108; --green:#66bb6a}}
 [data-look=table] #wall{display:block;padding:0 0 8px}
 [data-look=table] #cols{display:grid;color:var(--dim);font-size:.78rem;padding:10px 12px 4px 16px;border-bottom:1px solid var(--line)}
-[data-look=table] :is(#cols,.deck){grid-template-columns:minmax(9rem,1.4fr) 5.5rem 8.5rem minmax(6rem,1fr) 9rem minmax(8rem,1.6fr);column-gap:14px;align-items:center}
+[data-look=table] :is(#cols,.deck){grid-template-columns:minmax(8rem,1.3fr) 5rem 8rem minmax(9rem,1.2fr) minmax(5rem,.8fr) 8.5rem minmax(8rem,1.5fr);column-gap:14px;align-items:center}
 [data-look=table] .deck{display:grid;width:100%;min-height:0;border:0;border-bottom:1px solid var(--line);border-left:4px solid transparent;border-radius:0;background:none;padding:7px 12px;overflow:visible}
 [data-look=table] :is(.body,.umd){display:contents}
 [data-look=table] .deck .umd{color:inherit}
@@ -1131,11 +1171,12 @@ html[data-look=table]{--bg:#fff; --text:#111; --dim:#666; --box:#f3f3f3; --line:
 [data-look=table] .deck .umd span:last-child{grid-column:1;grid-row:2;color:var(--dim)}
 [data-look=table] .state{grid-column:2;grid-row:1}
 [data-look=table] .tc{grid-column:3;grid-row:1;font-size:1rem}
-[data-look=table] .clip{grid-column:4;grid-row:1}
-[data-look=table] .media{grid-column:5;grid-row:1}
-[data-look=table] .note{grid-column:5;grid-row:2}
-[data-look=table] .why{grid-column:6;grid-row:1}
-[data-look=table] .note.hid{grid-column:6;grid-row:2}
+[data-look=table] .fmtbox{grid-column:4;grid-row:1/span 2}
+[data-look=table] .clip{grid-column:5;grid-row:1}
+[data-look=table] .media{grid-column:6;grid-row:1}
+[data-look=table] .note{grid-column:6;grid-row:2}
+[data-look=table] .why{grid-column:7;grid-row:1}
+[data-look=table] .note.hid{grid-column:7;grid-row:2}
 [data-look=table] .deck.warn{border-left-color:var(--amber);background:var(--amber-bg)}
 [data-look=table] .deck.warn .why{color:var(--amber-text)}
 [data-look=table] .deck.crit{border-left-color:var(--red);background:var(--red-bg)}
@@ -1143,10 +1184,11 @@ html[data-look=table]{--bg:#fff; --text:#111; --dim:#666; --box:#f3f3f3; --line:
 @media (max-width:700px){
   [data-look=table] #cols,[data-look=table] .clip,[data-look=table] .deck .umd span:last-child{display:none}
   [data-look=table] .deck{grid-template-columns:1fr auto auto;row-gap:3px}
-  [data-look=table] .media{grid-column:1/-1;grid-row:2}
-  [data-look=table] .note{grid-column:1/-1;grid-row:3}
-  [data-look=table] .why{grid-column:1/-1;grid-row:4}
-  [data-look=table] .note.hid{grid-column:1/-1;grid-row:5}
+  [data-look=table] .fmtbox{grid-column:1/-1;grid-row:2}
+  [data-look=table] .media{grid-column:1/-1;grid-row:3}
+  [data-look=table] .note{grid-column:1/-1;grid-row:4}
+  [data-look=table] .why{grid-column:1/-1;grid-row:5}
+  [data-look=table] .note.hid{grid-column:1/-1;grid-row:6}
 }
 </style></head><body>
 <header>
@@ -1157,7 +1199,7 @@ html[data-look=table]{--bg:#fff; --text:#111; --dim:#666; --box:#f3f3f3; --line:
 </header>
 <div id="link">Lost contact with the monitor computer. This screen is not live.</div>
 <div id="banner"><span id="bmsg"></span><button id="ack">Acknowledge</button></div>
-<div id="cols"><span>Deck</span><span>State</span><span>Timecode</span><span>Clip</span><span>Media</span><span>Alerts</span></div>
+<div id="cols"><span>Deck</span><span>State</span><span>Timecode</span><span>Format</span><span>Clip</span><span>Media</span><span>Alerts</span></div>
 <main id="wall"></main>
 <div id="empty" hidden><p>No decks yet.</p><button id="find0">Find Ki Pros on this network</button></div>
 <section><h2>Recent events</h2><div id="log"></div></section>
@@ -1204,12 +1246,14 @@ function tile(d,fresh){
   const m=d.media, warn=S.media_warn_pct;
   const mcls=m==null?'':(m<=warn/3?'out':(m<=warn?'low':''));
   const why=d.alerts.map(a=>esc(a.msg)).join('<br>');
+  const fmt=(d.format||d.format_in||d.codec)?`<div class="fmtbox">${d.format?`<div class="fmt">${esc(d.format)}</div>`:''}${d.format_in?`<div class="codec">Input now ${esc(d.format_in)}</div>`:''}${d.codec?`<div class="codec">${esc(d.codec)}</div>`:''}</div>`:'';
   const left=d.eta==null?'':(d.eta>=3600?Math.floor(d.eta/3600)+'h '+String(Math.floor(d.eta%3600/60)).padStart(2,'0')+'m':Math.floor(d.eta/60)+' min')+' left';
   return `<button class="deck ${d.level==='ok'?'':d.level} ${fresh?'fresh':''} ${waiting?'wait':''}" data-id="${esc(d.id)}">
     <div class="body">
       <div class="state ${d.recording?'rec':''}"><span class="dot"></span>${esc(d.recording?'REC':state)}</div>
       ${d.tc?`<div class="tc">${esc(d.tc)}</div>`:''}
       ${d.clip?`<div class="clip">${esc(d.clip)}</div>`:''}
+      ${fmt}
       ${m!=null?`<div class="media"><div class="bar ${mcls}"><i style="width:${Math.max(0,Math.min(100,m))}%"></i></div>${Math.round(m)}%</div>`:''}
       ${left?`<div class="note">${esc(left)}</div>`:''}
       ${why?`<div class="why">${why}</div>`:''}
