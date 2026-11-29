@@ -21,6 +21,8 @@ ON EACH KI PRO
 """
 import argparse
 import collections
+import concurrent.futures
+import subprocess
 import json
 import os
 import re
@@ -214,14 +216,16 @@ BENIGN = {"", "0", "ok", "uninitialized", "off", "none", "no", "normal", "clear"
           "no alarm", "no alarms", "inactive", "disabled", "n/a", "no warning"}
 HOST_RE = re.compile(r"^[A-Za-z0-9.\-]+(:\d{1,5})?$")
 
-VERSION = "8"
+VERSION = "9"
 NOTREC_HOLD = 6.0       # with auto-arm on, a stopped deck alerts after this many seconds (lets a stop-all disarm first)
 PARTIAL_ROLL = 15.0     # auto-arm when most decks have been recording this long, so a deck that never started alerts
 TC_STUCK = 8.0          # recording but timecode frozen this long = alert
 
 DEFAULT_CONFIG = {"poll_seconds": 2, "media_warn_pct": 15, "media_warn_min": 20, "auto_arm": True,
-                  "armed": False, "devices": []}
+                  "armed": False, "look": "showpocket", "devices": []}
 AUTO = {"suppress": False, "partial_since": None, "rolling": False}
+LOOKS = ("showpocket", "multiview", "rack", "table")
+SCAN_PORT = int(os.environ.get("KIPRO_SCAN_PORT", "80"))
 
 config_lock = threading.Lock()
 CONFIG = dict(DEFAULT_CONFIG)
@@ -800,6 +804,76 @@ def set_devices_from_text(text):
     return []
 
 
+def local_prefixes():
+    """First three numbers of every network this computer is on, e.g. ['192.168.1']."""
+    ips = []
+
+    def add(ip):
+        if re.match(r"^\d+\.\d+\.\d+\.\d+$", ip) and not ip.startswith(("127.", "169.254.")) and ip not in ips:
+            ips.append(ip)
+    add(lan_ip())
+    try:
+        if os.name == "nt":
+            out = subprocess.run(["ipconfig"], capture_output=True, text=True, timeout=5, creationflags=0x08000000).stdout
+            for m in re.finditer(r"IPv4[^:\n]*:\s*(\d+\.\d+\.\d+\.\d+)", out):
+                add(m.group(1))
+        else:
+            try:
+                out = subprocess.run(["ifconfig"], capture_output=True, text=True, timeout=5).stdout
+            except OSError:
+                out = subprocess.run(["ip", "-4", "-o", "addr"], capture_output=True, text=True, timeout=5).stdout
+            for m in re.finditer(r"inet (?:addr:)?(\d+\.\d+\.\d+\.\d+)", out):
+                add(m.group(1))
+    except Exception:
+        pass
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            add(info[4][0])
+    except Exception:
+        pass
+    out = []
+    for ip in ips:
+        pre = ip.rsplit(".", 1)[0]
+        if pre not in out:
+            out.append(pre)
+    return out
+
+
+def probe(ip):
+    """Ask one address for its transport state. Only a Ki Pro answers in this form."""
+    host = ip if SCAN_PORT == 80 else "%s:%d" % (ip, SCAN_PORT)
+
+    def ask(pid, timeout):
+        d = parse_json(http_get(host, "/config?action=get&paramid=" + pid, timeout))
+        return d if isinstance(d, dict) and "value" in d else None
+    try:
+        d = ask(P_TRANSPORT, 0.8)
+        if not d or not ("TransportState" in str(d.get("name", "")) or "value_name" in d):
+            return None
+    except Exception:
+        return None
+    name, go = "", False
+    try:
+        name = str((ask(P_NAME, 2) or {}).get("value", "")).strip()
+    except Exception:
+        pass
+    try:
+        go = ask("eParamID_Media_Slot_1_State", 2) is not None
+    except Exception:
+        pass
+    return {"host": host, "name": name[:40], "model": "Ki Pro GO" if go else "Ki Pro"}
+
+
+def scan(prefixes):
+    ips = ["%s.%d" % (pre, i) for pre in prefixes for i in range(1, 255)]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=64) as ex:
+        found = [r for r in ex.map(probe, ips) if r]
+    known = {d["host"] for d in CONFIG["devices"]}
+    for f in found:
+        f["known"] = f["host"] in known
+    return found
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "KiProMonitor/" + VERSION
 
@@ -828,9 +902,12 @@ class Handler(BaseHTTPRequestHandler):
                 "auto_arm": bool(CONFIG.get("auto_arm", True)), "auto_held": AUTO["suppress"],
                 "media_warn_pct": CONFIG.get("media_warn_pct", 15),
                 "media_warn_min": CONFIG.get("media_warn_min", 20),
+                "look": CONFIG.get("look") if CONFIG.get("look") in LOOKS else LOOKS[0],
                 "decks": [DECKS[i].snapshot for i in order if i in DECKS],
                 "log": list(LOG)[:80],
             })
+        elif path == "/api/nets":
+            self.send(200, {"prefixes": local_prefixes()})
         else:
             self.send(404, {"error": "not found"})
 
@@ -841,6 +918,12 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             return self.send(400, {"error": "bad request"})
         path = self.path.split("?")[0]
+        if path == "/api/scan":             # slow, and changes nothing, so it runs outside the settings lock
+            pres = [str(x).strip().rstrip(".") for x in (body.get("prefixes") or [])][:4]
+            bad = [x for x in pres if not re.match(r"^\d{1,3}\.\d{1,3}\.\d{1,3}$", x) or any(int(n) > 255 for n in x.split("."))]
+            if bad or not pres:
+                return self.send(400, {"error": "Give the first three numbers of the decks' addresses, such as 192.168.1"})
+            return self.send(200, {"found": scan(pres)})
         with config_lock:
             if path == "/api/devices":
                 errors = set_devices_from_text(str(body.get("text", "")))
@@ -849,6 +932,8 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/api/settings":
                 if "auto_arm" in body:
                     CONFIG["auto_arm"] = bool(body["auto_arm"])
+                if body.get("look") in LOOKS:
+                    CONFIG["look"] = body["look"]
                 if "armed" in body:
                     CONFIG["armed"] = bool(body["armed"])
                     rolling = bool(rolling_decks()[1])
@@ -985,6 +1070,84 @@ textarea{min-height:240px}
 label.chk{display:flex;gap:10px;align-items:flex-start;padding:9px 0;border-top:1px solid var(--line);line-height:1.3}
 label.chk input{width:20px;height:20px;flex:none;margin-top:1px}
 label.chk small{display:block;color:var(--dim)}
+#cols{display:none}
+#found{margin-top:8px;color:var(--dim);font-size:.95rem}
+small.pid{font-family:var(--mono);font-size:.72rem;overflow-wrap:anywhere}
+select{font:inherit;color:inherit;background:var(--field);border:1px solid var(--line);border-radius:6px;padding:9px;width:100%}
+
+/* ---------- look: Multiviewer. Black, square, labels under each tile like a multiviewer's UMDs ---------- */
+html[data-look=multiview]{color-scheme:dark;
+  --bg:#000; --text:#f2f2f2; --dim:#9a9a9a; --box:#0c0c0c; --box2:#1c1c1c; --line:#3c3c3c; --field:#0c0c0c;
+  --red:#e10600; --red-text:#ff6b66; --red-bg:#2a0000; --red-flash:#5c0000;
+  --amber:#ffc400; --amber-ink:#000; --amber-text:#ffc400; --green:#00c853;
+  --sans:"Avenir Next Condensed","Roboto Condensed","Arial Narrow","Helvetica Neue",Arial,sans-serif}
+[data-look=multiview] :is(button,.deck,dialog,#banner,#link,textarea,input,select,.bar){border-radius:0}
+[data-look=multiview] #wall{gap:3px;padding:6px}
+[data-look=multiview] .umd{justify-content:center;text-align:center;text-transform:uppercase;letter-spacing:.04em}
+[data-look=multiview] .umd span:last-child{display:none}
+[data-look=multiview] .tc{font-family:var(--mono);font-size:1.35rem;font-weight:500}
+[data-look=multiview] .state{font-size:.8rem;letter-spacing:.08em;text-transform:uppercase;color:var(--dim)}
+[data-look=multiview] .dot{display:none}
+[data-look=multiview] .state.rec{align-self:flex-start;background:var(--red);color:#fff;padding:1px 8px}
+[data-look=multiview] button{text-transform:uppercase;letter-spacing:.05em;font-size:.85rem}
+[data-look=multiview] .bar{height:4px}
+
+/* ---------- look: Rack. Faceplates, an amber timecode window, and board tape for the names ---------- */
+html[data-look=rack]{color-scheme:dark;
+  --bg:#232527; --text:#e9e6df; --dim:#a3a097; --box:#35383b; --box2:#f3f0e6; --line:#131415; --field:#17181a;
+  --red:#e5351f; --red-text:#ff8a78; --red-bg:#4a2320; --red-flash:#70302a;
+  --amber:#ffb000; --amber-ink:#1d1400; --amber-text:#ffb000; --green:#46d160;
+  --sans:"Avenir Next Condensed","Roboto Condensed","Arial Narrow","Helvetica Neue",Arial,sans-serif}
+[data-look=rack] :is(button,.deck,dialog,#banner,#link,textarea,input,select){border-radius:3px}
+[data-look=rack] button{background:linear-gradient(#474a4e,#34373a);box-shadow:inset 0 1px 0 rgba(255,255,255,.1);text-transform:uppercase;letter-spacing:.06em;font-size:.82rem}
+[data-look=rack] button.on{background:var(--red)}
+[data-look=rack] #banner button{background:#fff}
+[data-look=rack] .deck{border-width:1px;background:linear-gradient(#3c3f43,#2e3033);box-shadow:inset 0 1px 0 rgba(255,255,255,.08)}
+[data-look=rack] .deck.crit{background:var(--red-bg)}
+[data-look=rack] .tc{font-family:var(--mono);font-weight:500;letter-spacing:.04em;color:#ffb000;background:#0b0b0a;border:1px solid #000;border-radius:2px;padding:4px 8px;box-shadow:inset 0 0 6px #000}
+[data-look=rack] .state{text-transform:uppercase;font-size:.78rem;letter-spacing:.1em;color:var(--dim)}
+[data-look=rack] .state.rec{color:var(--text)}
+[data-look=rack] .dot{width:12px;height:12px;background:#4a1512;border:1px solid #000}
+[data-look=rack] .rec .dot{background:#ff3b22;box-shadow:0 0 8px #ff3b22}
+[data-look=rack] .bar{height:8px;border-radius:1px;background:#0b0b0a;border:1px solid #000}
+[data-look=rack] .bar i{background-image:repeating-linear-gradient(90deg,transparent 0 6px,#0b0b0a 6px 8px)}
+[data-look=rack] .umd{color:#141414;text-transform:uppercase;letter-spacing:.03em;font-weight:800;border-top-color:#000}
+[data-look=rack] .umd span:last-child{color:#555}
+
+/* ---------- look: Table. One row per deck, no tiles ---------- */
+html[data-look=table]{--bg:#fff; --text:#111; --dim:#666; --box:#f3f3f3; --line:#dcdcdc; --field:#fff;
+  --red:#c62828; --red-text:#b71c1c; --red-bg:#fdecea; --red-flash:#f8c9c4;
+  --amber:#f2a900; --amber-ink:#2b1d00; --amber-text:#8a5a00; --amber-bg:#fff6dc; --green:#2e7d32}
+@media (prefers-color-scheme:dark){html[data-look=table]{--bg:#111; --text:#eee; --dim:#999; --box:#1e1e1e; --line:#2e2e2e; --field:#161616;
+  --red:#e5503c; --red-text:#ff8a78; --red-bg:#2c1512; --red-flash:#4d1e19;
+  --amber:#e8ad32; --amber-ink:#2a1c00; --amber-text:#e8ad32; --amber-bg:#2a2108; --green:#66bb6a}}
+[data-look=table] #wall{display:block;padding:0 0 8px}
+[data-look=table] #cols{display:grid;color:var(--dim);font-size:.78rem;padding:10px 12px 4px 16px;border-bottom:1px solid var(--line)}
+[data-look=table] :is(#cols,.deck){grid-template-columns:minmax(9rem,1.4fr) 5.5rem 8.5rem minmax(6rem,1fr) 9rem minmax(8rem,1.6fr);column-gap:14px;align-items:center}
+[data-look=table] .deck{display:grid;width:100%;min-height:0;border:0;border-bottom:1px solid var(--line);border-left:4px solid transparent;border-radius:0;background:none;padding:7px 12px;overflow:visible}
+[data-look=table] :is(.body,.umd){display:contents}
+[data-look=table] .deck .umd{color:inherit}
+[data-look=table] .umd span:first-child{grid-column:1;grid-row:1;font-weight:600}
+[data-look=table] .deck .umd span:last-child{grid-column:1;grid-row:2;color:var(--dim)}
+[data-look=table] .state{grid-column:2;grid-row:1}
+[data-look=table] .tc{grid-column:3;grid-row:1;font-size:1rem}
+[data-look=table] .clip{grid-column:4;grid-row:1}
+[data-look=table] .media{grid-column:5;grid-row:1}
+[data-look=table] .note{grid-column:5;grid-row:2}
+[data-look=table] .why{grid-column:6;grid-row:1}
+[data-look=table] .note.hid{grid-column:6;grid-row:2}
+[data-look=table] .deck.warn{border-left-color:var(--amber);background:var(--amber-bg)}
+[data-look=table] .deck.warn .why{color:var(--amber-text)}
+[data-look=table] .deck.crit{border-left-color:var(--red);background:var(--red-bg)}
+[data-look=table] .deck.crit .why{color:var(--red-text)}
+@media (max-width:700px){
+  [data-look=table] #cols,[data-look=table] .clip,[data-look=table] .deck .umd span:last-child{display:none}
+  [data-look=table] .deck{grid-template-columns:1fr auto auto;row-gap:3px}
+  [data-look=table] .media{grid-column:1/-1;grid-row:2}
+  [data-look=table] .note{grid-column:1/-1;grid-row:3}
+  [data-look=table] .why{grid-column:1/-1;grid-row:4}
+  [data-look=table] .note.hid{grid-column:1/-1;grid-row:5}
+}
 </style></head><body>
 <header>
   <div id="counts">Connecting…</div>
@@ -994,19 +1157,27 @@ label.chk small{display:block;color:var(--dim)}
 </header>
 <div id="link">Lost contact with the monitor computer. This screen is not live.</div>
 <div id="banner"><span id="bmsg"></span><button id="ack">Acknowledge</button></div>
+<div id="cols"><span>Deck</span><span>State</span><span>Timecode</span><span>Clip</span><span>Media</span><span>Alerts</span></div>
 <main id="wall"></main>
-<div id="empty" hidden>No decks yet. Tap Decks and list each Ki Pro's name and IP address.</div>
+<div id="empty" hidden><p>No decks yet.</p><button id="find0">Find Ki Pros on this network</button></div>
 <section><h2>Recent events</h2><div id="log"></div></section>
 <div id="ver"></div>
 
 <dialog id="dlgDecks"><h3>Decks and settings</h3>
   <p>One deck per line: name, then IP address. Tiles appear in this order.</p>
   <textarea id="txt" spellcheck="false" placeholder="Ultra 1, 192.168.10.101&#10;Ultra 2, 192.168.10.102&#10;GO A, 192.168.10.121"></textarea>
-  <p style="margin-top:12px">Warn when media drops to this percent left:</p>
+  <div class="row" style="justify-content:flex-start;align-items:center;margin-top:8px">
+    <button id="find">Find Ki Pros on this network</button>
+    <input id="range" type="text" inputmode="decimal" placeholder="192.168.1" aria-label="Network to search, first three numbers" style="flex:1;min-width:8rem;background:var(--field);color:var(--text);border:1px solid var(--line);border-radius:6px;padding:10px;font-size:16px">
+  </div>
+  <div id="found"></div>
+  <p style="margin-top:16px">Warn when media drops to this percent left:</p>
   <input id="warn" type="number" min="1" max="90" inputmode="numeric">
   <p style="margin-top:12px">Warn when a drive has this many minutes of recording left (0 turns this off):</p>
   <input id="warnmin" type="number" min="0" max="600" inputmode="numeric">
   <label class="chk" style="margin-top:12px"><input type="checkbox" id="auto"><span>Arm automatically<small>Arms when the decks start recording and disarms when they all stop. A single deck that stops still alerts.</small></span></label>
+  <p style="margin-top:12px">Look, for everyone viewing:</p>
+  <select id="look"><option value="showpocket">Show Pocket</option><option value="multiview">Multiviewer</option><option value="rack">Rack</option><option value="table">Table</option></select>
   <div class="err" id="err"></div>
   <div class="row"><button class="quiet" id="cancel">Cancel</button><button id="save">Save</button></div>
 </dialog>
@@ -1042,7 +1213,7 @@ function tile(d,fresh){
       ${m!=null?`<div class="media"><div class="bar ${mcls}"><i style="width:${Math.max(0,Math.min(100,m))}%"></i></div>${Math.round(m)}%</div>`:''}
       ${left?`<div class="note">${esc(left)}</div>`:''}
       ${why?`<div class="why">${why}</div>`:''}
-      ${d.hidden?`<div class="note">${d.hidden} alarm${d.hidden===1?'':'s'} hidden</div>`:''}
+      ${d.hidden?`<div class="note hid">${d.hidden} alarm${d.hidden===1?'':'s'} hidden</div>`:''}
     </div>
     <div class="umd"><span>${esc(d.name)}</span><span>${esc(d.host.replace(/^\d+\.\d+\./,'.'))}</span></div>
   </button>`;
@@ -1052,6 +1223,7 @@ function render(){
   const n=S.decks.length, rec=S.decks.filter(d=>d.recording).length, off=S.decks.filter(d=>d.online===false).length;
   const crit=S.decks.filter(d=>d.level==='crit').length, warn=S.decks.filter(d=>d.level==='warn').length;
   $('counts').innerHTML=`${rec} of ${n} recording<small>${off?off+' offline, ':''}${crit} alert${crit===1?'':'s'}, ${warn} warning${warn===1?'':'s'}${S.armed?'':(S.auto_held?' (disarmed by hand until all decks stop)':(S.auto_arm?' (will arm when the decks roll)':' (not armed)'))}</small>`;
+  document.documentElement.dataset.look=S.look;
   $('ver').textContent='Ki Pro Monitor v'+S.version+'. Watch-only: it never sends a command to a deck.';
   $('arm').textContent=S.armed?'Armed':'Arm'; $('arm').classList.toggle('on',S.armed); $('arm').setAttribute('aria-pressed',S.armed);
   const keys=critKeys(); for(const k of [...acked]) if(!keys.includes(k)) acked.delete(k);
@@ -1088,9 +1260,31 @@ $('arm').onclick=async()=>{ if(!S) return;
   if(S.armed && !confirm('Disarm? Decks that stop recording will no longer alert.')) return;
   await post('/api/settings',{armed:!S.armed}).catch(e=>alert(e.message)); tick(); };
 
-$('edit').onclick=()=>{ $('txt').value=(S?S.decks:[]).map(d=>d.name+', '+d.host).join('\n'); $('warn').value=S?S.media_warn_pct:15; $('warnmin').value=S?S.media_warn_min:20; $('auto').checked=S?S.auto_arm:true; $('err').textContent=''; $('dlgDecks').showModal(); };
+$('edit').onclick=()=>{ $('txt').value=(S?S.decks:[]).map(d=>d.name+', '+d.host).join('\n'); $('warn').value=S?S.media_warn_pct:15; $('warnmin').value=S?S.media_warn_min:20; $('auto').checked=S?S.auto_arm:true; $('look').value=S?S.look:'showpocket'; $('found').textContent=''; $('err').textContent=''; $('dlgDecks').showModal(); };
 $('cancel').onclick=()=>$('dlgDecks').close();
-$('save').onclick=async()=>{ try{ await post('/api/devices',{text:$('txt').value}); await post('/api/settings',{media_warn_pct:$('warn').value,media_warn_min:$('warnmin').value,auto_arm:$('auto').checked}); $('dlgDecks').close(); tick(); }catch(e){ $('err').textContent=e.message; } };
+$('look').onchange=()=>{document.documentElement.dataset.look=$('look').value;};   // preview before saving
+$('dlgDecks').addEventListener('close',()=>{if(S)document.documentElement.dataset.look=S.look;});
+async function findDecks(){
+  const box=$('found'); let pre=$('range').value.split(',').map(x=>x.trim()).filter(Boolean);
+  if(!pre.length){ try{ pre=(await (await fetch('/api/nets')).json()).prefixes; $('range').value=pre.join(', '); }catch(e){} }
+  if(!pre.length){ box.textContent="Could not tell which network this computer is on. Type the first three numbers of the decks' addresses in the box, such as 192.168.1, then search again."; return; }
+  box.textContent='Searching '+pre.map(p=>p+'.1 to .254').join(' and ')+'…'; $('find').disabled=true;
+  try{ showFound((await post('/api/scan',{prefixes:pre})).found,pre); }catch(e){ box.textContent=e.message; }
+  $('find').disabled=false;
+}
+function showFound(list,pre){
+  const box=$('found'), have=new Set($('txt').value.split('\n').map(l=>l.split(',').pop().trim()).filter(Boolean));
+  const last=h=>+h.split(':')[0].split('.').pop();
+  list.sort((a,b)=>a.host.localeCompare(b.host,undefined,{numeric:true}));
+  if(!list.length){ box.textContent='No Ki Pros answered on '+pre.map(p=>p+'.x').join(' or ')+'. Check they are powered, on this network, and have web login turned off. If they use a different range, type its first three numbers in the box.'; return; }
+  box.innerHTML=list.map((f,i)=>{const dup=have.has(f.host); return `<label class="chk"><input type="checkbox" class="fnd" data-i="${i}" ${dup?'disabled':'checked'}><span>${esc(f.name||f.model)}<small>${esc(f.host)}, ${esc(f.model)}${dup?', already in the list':''}</small></span></label>`;}).join('')
+    +'<div class="row" style="justify-content:flex-start"><button id="addf">Add ticked decks to the list</button></div>';
+  $('addf').onclick=()=>{ const lines=[...document.querySelectorAll('.fnd')].filter(c=>c.checked&&!c.disabled).map(c=>{const f=list[+c.dataset.i]; return (f.name||(f.model+' .'+last(f.host)))+', '+f.host;});
+    const t=$('txt'); t.value=(t.value.trim()?t.value.trim()+'\n':'')+lines.join('\n'); box.textContent=lines.length+' added to the list. Rename them if you like, then press Save.'; };
+}
+$('find').onclick=findDecks;
+$('find0').onclick=()=>{ $('edit').onclick(); findDecks(); };
+$('save').onclick=async()=>{ try{ await post('/api/devices',{text:$('txt').value}); await post('/api/settings',{media_warn_pct:$('warn').value,media_warn_min:$('warnmin').value,auto_arm:$('auto').checked,look:$('look').value}); $('dlgDecks').close(); tick(); }catch(e){ $('err').textContent=e.message; } };
 
 $('wall').onclick=e=>{const b=e.target.closest('.deck'); if(!b) return; openId=b.dataset.id; fillDeck(true); $('dlgDeck').showModal();};
 $('close').onclick=()=>$('dlgDeck').close(); $('dlgDeck').addEventListener('close',()=>openId=null);
@@ -1099,7 +1293,7 @@ function fillDeck(force){
   const d=S.decks.find(x=>x.id===openId); if(!d){$('dlgDeck').close();return;}
   if(!force && $('dBody').contains(document.activeElement)) return;
   $('dName').textContent=d.name+'  ('+d.host+')';
-  let h=`<p>${esc(d.online===false?'Offline':(d.state||'Checking…'))}${d.sysname?' · deck calls itself “'+esc(d.sysname)+'”':''}</p>`;
+  let h=`<p>${esc(d.online===false?'Offline':(d.state||'Checking…'))}${d.sysname?'. The deck calls itself “'+esc(d.sysname)+'”.':''}</p>`;
   h+=`<label class="chk"><input type="checkbox" id="exp" ${d.expect?'checked':''}><span>Alert if this deck is not recording while armed<small>Turn off for a spare or a playback deck.</small></span></label>`;
   h+=`<label class="chk"><input type="checkbox" id="tcc" ${d.tc_check?'checked':''}><span>Alert if timecode stops while this deck is recording<small>Turn off if this deck's timecode source does not run during a record.</small></span></label>`;
   if(d.can_hide||d.hidden){ h+='<h2>Alarms left over from earlier</h2><p>Hiding takes the alarms showing now off this tile. Each one comes back by itself if the deck clears it and raises it again.</p><div class="row" style="justify-content:flex-start;margin:0 0 6px">';
@@ -1108,7 +1302,7 @@ function fillDeck(force){
     h+='</div>'; }
   if(d.params.length){ h+='<h2>Readouts found on this deck</h2><p>Untick any that give false alerts, such as an input you are not using.</p>';
     const what={status:'Alerts on a fault',input:'Alerts on no video',alarm:'Warns when active',media:'Media level',info:'Shown only, never alerts',slot:'Shown only',flag:'Alerts when the deck raises it'};
-    for(const p of d.params) h+=`<label class="chk"><input type="checkbox" class="ign" value="${esc(p.id)}" ${p.ignored?'':'checked'} ${p.kind==='info'?'disabled':''}><span>${esc(p.label)}: <b>${esc(p.value==null?'no reading':p.value)}</b><small>${esc(what[p.kind]||'')} · ${esc(p.id)}</small></span></label>`;
+    for(const p of d.params) h+=`<label class="chk"><input type="checkbox" class="ign" value="${esc(p.id)}" ${p.ignored?'':'checked'} ${p.kind==='info'?'disabled':''}><span>${esc(p.label)}: <b>${esc(p.value==null?'no reading':p.value)}</b><small>${esc(what[p.kind]||'')}</small><small class="pid">${esc(p.id)}</small></span></label>`;
   } else h+=`<p>${esc(d.scan_note|| (d.scanned?'This deck lists no extra alarm or media readouts.':'Deck parameters have not been read yet.'))}</p>`;
   $('dBody').innerHTML=h;
   $('exp').onchange=e=>post('/api/deck',{id:d.id,expect:e.target.checked}).catch(x=>alert(x.message));
