@@ -57,7 +57,8 @@ def data_dir():
     return d
 
 
-CONFIG_PATH = os.path.join(data_dir(), "kipro_monitor_config.json")
+# KIPRO_CONFIG lets the tests use a throwaway settings file instead of the real one
+CONFIG_PATH = os.environ.get("KIPRO_CONFIG") or os.path.join(data_dir(), "kipro_monitor_config.json")
 
 P_TRANSPORT = "eParamID_TransportState"
 P_MEDIA = "eParamID_CurrentMediaAvailable"

@@ -19,3 +19,7 @@ On each Ki Pro: a static IP on the same subnet, and User Authentication disabled
 
 Every push to `main` builds and self-tests the Mac and Windows apps, then publishes them as the release for the
 version number set in `kipro_monitor.py`. `python3 kipro_monitor.py` still runs it as a plain script.
+
+## Test
+
+`bash tests/run_all.sh` runs the monitor against simulated decks. It takes about eight minutes and does not touch your settings.
