@@ -234,7 +234,7 @@ BENIGN = {"", "0", "ok", "uninitialized", "off", "none", "no", "normal", "clear"
           "no alarm", "no alarms", "inactive", "disabled", "n/a", "no warning"}
 HOST_RE = re.compile(r"^[A-Za-z0-9.\-]+(:\d{1,5})?$")
 
-VERSION = "14"
+VERSION = "15"
 NOTREC_HOLD = 6.0       # with auto-arm on, a stopped deck alerts after this many seconds (lets a stop-all disarm first)
 PARTIAL_ROLL = 15.0     # auto-arm when most decks have been recording this long, so a deck that never started alerts
 TC_STUCK = 8.0          # recording but timecode frozen this long = alert

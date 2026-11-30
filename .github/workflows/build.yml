@@ -131,5 +131,5 @@ jobs:
             - **Mac with an Intel chip:** KiProMonitor-mac-intel.zip
             - **Windows:** KiProMonitor-windows.zip
 
-            Unzip, then double-click. These builds are not signed, so the first launch needs one extra step:
-            on a Mac, System Settings > Privacy & Security > Open Anyway; on Windows, More info > Run anyway.
+            Unzip, then double-click. The Mac apps are signed and checked by Apple, so they open normally.
+            The Windows app is not signed, so its first launch needs one extra step: More info > Run anyway.

@@ -17,6 +17,12 @@ monitor makes to a deck are reads: `GET /config?action=get&paramid=…`, `GET /d
 - `kipro.spec` packages it with PyInstaller. `.github/workflows/build.yml` builds and self-tests Mac
   (Apple chip and Intel) and Windows apps on every push to `main`, then publishes them as the release for
   the number in `VERSION`.
+- **Mac signing:** the build signs the Mac apps with the owner's Developer ID certificate and has Apple check
+  them (notarization), using five repository secrets (`MAC_CERT_P12`, `MAC_CERT_PASSWORD`, `APPLE_ID`,
+  `APPLE_TEAM_ID`, `APPLE_APP_PASSWORD`). Without the secrets the build still works, unsigned. The certificate
+  and its key are kept on the owner's Mac in `~/.kipro-signing` and expire on 30 December 2027. To try a build
+  change without publishing, push a branch and run `gh workflow run build.yml --ref <branch>`. The Windows app
+  is not signed.
 - **Bump `VERSION` for every change a user would notice.** Pushing without a bump replaces the files on
   the existing release.
 - `tests/` holds simulated decks and the checks that run against them.
