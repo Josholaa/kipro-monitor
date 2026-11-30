@@ -21,6 +21,8 @@ ON EACH KI PRO
 """
 import argparse
 import collections
+import csv
+import io
 import concurrent.futures
 import subprocess
 import json
@@ -33,6 +35,7 @@ import time
 import base64
 import html
 import urllib.error
+import urllib.parse
 import urllib.request
 import traceback
 import webbrowser
@@ -73,6 +76,7 @@ MEDIA_RE = re.compile(r"MediaAvailable|PercentRemain|MediaRemain|PercentFree", r
 ALARM_RE = re.compile(r"Alarm|Warning|DroppedFrame")
 INPUT_RE = re.compile(r"Detect\w*Input\w*Format|Input\w*Detect|Input\w*Status", re.I)
 MAX_EXTRAS = 40
+MAX_AUDIO = 12                  # audio settings shown per deck. Shown only: none has been checked on a real deck
 
 # Status readouts confirmed on a real Ki Pro Ultra. Each is tried on every deck; ones a
 # deck does not have are dropped after three misses. Values are matched by their text.
@@ -230,12 +234,12 @@ BENIGN = {"", "0", "ok", "uninitialized", "off", "none", "no", "normal", "clear"
           "no alarm", "no alarms", "inactive", "disabled", "n/a", "no warning"}
 HOST_RE = re.compile(r"^[A-Za-z0-9.\-]+(:\d{1,5})?$")
 
-VERSION = "13"
+VERSION = "14"
 NOTREC_HOLD = 6.0       # with auto-arm on, a stopped deck alerts after this many seconds (lets a stop-all disarm first)
 PARTIAL_ROLL = 15.0     # auto-arm when most decks have been recording this long, so a deck that never started alerts
 TC_STUCK = 8.0          # recording but timecode frozen this long = alert
 
-DEFAULT_CONFIG = {"poll_seconds": 2, "media_warn_pct": 15, "media_warn_min": 20, "auto_arm": True,
+DEFAULT_CONFIG = {"record": False, "poll_seconds": 2, "media_warn_pct": 15, "media_warn_min": 20, "auto_arm": True,
                   "armed": False, "look": "showpocket", "show_minutes": 0, "devices": []}
 AUTO = {"suppress": False, "partial_since": None, "rolling": False}
 LOOKS = ("showpocket", "multiview", "rack", "table")
@@ -250,6 +254,117 @@ OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 def log(deck, level, msg):
     LOG.appendleft({"t": time.time(), "deck": deck, "level": level, "msg": msg})
+    history({"kind": "event", "deck": deck, "level": level, "msg": msg})
+
+
+# ---- show report ------------------------------------------------------------------
+# Every event, and every record start and stop, is also kept in a file next to the settings, so a
+# report of the show survives closing the monitor.
+HISTORY_PATH = CONFIG_PATH + ".history.jsonl"
+HISTORY_MAX = 5 * 1024 * 1024
+HISTORY_ON = False              # turned on in main(), so the build's self-test writes nothing
+history_lock = threading.Lock()
+
+
+def history(row):
+    if not HISTORY_ON:
+        return
+    row = dict(row, t=round(time.time(), 1))
+    try:
+        with history_lock, open(HISTORY_PATH, "a", encoding="utf-8") as f:
+            f.write(json.dumps(row, separators=(",", ":")) + "\n")
+    except OSError:
+        pass
+
+
+def history_open():
+    """Once at start: drop the oldest half of an over-long file, and note that the monitor started."""
+    global HISTORY_ON
+    try:
+        if os.path.getsize(HISTORY_PATH) > HISTORY_MAX:
+            with open(HISTORY_PATH, "rb") as f:
+                f.seek(-HISTORY_MAX // 2, 2)
+                f.readline()
+                tail = f.read()
+            with open(HISTORY_PATH + ".tmp", "wb") as f:
+                f.write(tail)
+            os.replace(HISTORY_PATH + ".tmp", HISTORY_PATH)
+    except OSError:
+        pass
+    HISTORY_ON = True
+    history({"kind": "boot"})
+
+
+def read_history():
+    rows = []
+    try:
+        with open(HISTORY_PATH, "r", encoding="utf-8") as f:
+            for line in f:
+                try:
+                    rows.append(json.loads(line))
+                except ValueError:
+                    pass
+    except OSError:
+        pass
+    return rows
+
+
+def day_of(t):
+    return time.strftime("%Y-%m-%d", time.localtime(t))
+
+
+def build_report(rows, day=None, order=()):
+    """Turn the history into one day's report: each deck's records, and the alerts in order."""
+    takes, rolling, alerts = [], {}, []
+    for r in rows:
+        kind, t, deck = r.get("kind"), r.get("t", 0), r.get("deck", "")
+        if kind == "boot":
+            for tk in rolling.values():
+                tk["note"] = "The monitor was closed during this record, so its end was not seen"
+            rolling = {}
+        elif kind == "roll":
+            tk = {"deck": deck, "start": t, "end": None, "clip": "", "tc_in": r.get("tc", ""), "tc_out": "",
+                  "alerts": [], "note": "Already recording when the monitor first saw it" if r.get("late") else ""}
+            takes.append(tk)
+            rolling[deck] = tk
+        elif kind == "cut":
+            tk = rolling.pop(deck, None)
+            if tk:
+                tk.update(end=t, tc_out=r.get("tc", ""), clip=r.get("clip", ""))
+        elif kind == "event" and r.get("level") in ("crit", "warn", "ok") and deck != "Monitor":
+            alerts.append({"t": t, "deck": deck, "level": r["level"], "msg": r.get("msg", "")})
+            if deck in rolling and r["level"] != "ok":
+                rolling[deck]["alerts"].append({"t": t, "msg": r.get("msg", "")})
+    for tk in rolling.values():
+        tk["note"] = (tk["note"] + ". " if tk["note"] else "") + "Still recording"
+    days = sorted({day_of(x["start"]) for x in takes} | {day_of(x["t"]) for x in alerts}, reverse=True)
+    if day not in days:
+        day = days[0] if days else day_of(time.time())
+    mine = [tk for tk in takes if day_of(tk["start"]) == day]
+    for tk in mine:
+        tk["secs"] = (tk["end"] - tk["start"]) if tk["end"] else None
+    names = [n for n in order if any(tk["deck"] == n for tk in mine)]
+    names += sorted({tk["deck"] for tk in mine} - set(names))
+    return {"day": day, "days": days,
+            "decks": [{"name": n, "takes": [tk for tk in mine if tk["deck"] == n]} for n in names],
+            "alerts": [a for a in alerts if day_of(a["t"]) == day]}
+
+
+def report_csv(rep):
+    def clock(t):
+        return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t)) if t else ""
+    out = io.StringIO()
+    w = csv.writer(out)
+    w.writerow(["Deck", "Clip", "Started", "Stopped", "Length", "Timecode in", "Timecode out", "Alerts during the record", "Note"])
+    for d in rep["decks"]:
+        for tk in d["takes"]:
+            secs = int(tk["secs"]) if tk["secs"] is not None else None
+            w.writerow([d["name"], tk["clip"], clock(tk["start"]), clock(tk["end"]),
+                        "%d:%02d:%02d" % (secs // 3600, secs % 3600 // 60, secs % 60) if secs is not None else "",
+                        tk["tc_in"], tk["tc_out"],
+                        "; ".join("%s %s" % (time.strftime("%H:%M:%S", time.localtime(a["t"])), a["msg"]) for a in tk["alerts"]),
+                        tk["note"]])
+    return out.getvalue()
 
 
 def load_config():
@@ -309,6 +424,215 @@ def parse_json(text):
         return None
 
 
+def descriptor_items(text):
+    """The parameters in a deck's own list: [{"id", "name", "type", "ro"}]. ro is None when the list does not say."""
+    items = []
+    data = parse_json(text)
+    if data is not None:                     # JSON list of descriptors
+        stack = [data]
+        while stack:
+            x = stack.pop()
+            if isinstance(x, dict):
+                if "param_id" in x:
+                    items.append({"id": str(x["param_id"]), "name": str(x.get("param_name") or ""),
+                                  "type": str(x.get("param_type") or ""), "ro": None})
+                else:
+                    stack.extend(x.values())
+            elif isinstance(x, list):
+                stack.extend(x)
+    else:                                    # the text page a Ki Pro serves: "Paramid: ... Name: ... Access: ..."
+        plain = html.unescape(re.sub(r"<[^>]+>", "\n", text))
+        for block in re.split(r"(?=Paramid:?\s*eParamID_)", plain):
+            m = re.match(r"Paramid:?\s*(eParamID_\w+)", block)
+            if not m:
+                continue
+
+            def field(k):
+                f = re.search(r"\b%s:?[ \t]*\n?[ \t]*([^\n]+)" % k, block)
+                return f.group(1).strip() if f else ""
+            items.append({"id": m.group(1), "name": field("Name"), "type": field("Type"),
+                          "ro": field("Access").lower().startswith("read only")})
+    return items
+
+
+# ---- saving deck readings -----------------------------------------------------
+# Keeps a file of what the decks answer, so the monitor can be tested later without them.
+# It saves the reads the monitor already makes, plus one slow pass over every parameter a
+# deck lists. Reads only, like everything else here. One line of JSON per reading.
+REC_DIR = os.environ.get("KIPRO_RECORDINGS") or os.path.join(data_dir(), "recordings")
+REC_NAME_RE = re.compile(r"^kipro-readings-\d{8}-\d{6}\.jsonl$")
+REC_MAX_BYTES = 300 * 1024 * 1024       # a file stops growing here, so a forgotten one cannot fill the disk
+FULL_GAP = 0.1                          # seconds between reads in the complete read of a deck
+
+
+def why(e):
+    return "HTTP %d" % e.code if isinstance(e, urllib.error.HTTPError) else type(e).__name__
+
+
+class Recorder:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.f = None
+        self.name = ""
+        self.since = 0.0
+        self.lines = 0
+        self.size = 0
+        self.note = ""
+        self.last = {}          # (deck id, reading) -> last line saved, so only changes are written
+        self.full = {}          # deck id -> waiting | reading | done | failed
+        self.run_id = 0
+
+    @property
+    def on(self):
+        return self.f is not None
+
+    def write(self, deck, kind, once=None, **fields):
+        """Save one line. With once, the line is skipped when it repeats the last one under that name."""
+        if self.f is None:
+            return
+        did = deck.cfg["id"] if deck is not None else ""
+        row = {"t": round(time.time(), 3), "kind": kind}
+        if deck is not None:
+            row["deck"] = did
+        row.update(fields)
+        with self.lock:
+            if self.f is None:
+                return
+            if once is not None:
+                sig = json.dumps([kind, fields], sort_keys=True)
+                if self.last.get((did, once)) == sig:
+                    return
+                self.last[(did, once)] = sig
+            line = json.dumps(row, separators=(",", ":")) + "\n"
+            try:
+                self.f.write(line)
+                self.f.flush()
+            except OSError as e:
+                self._close("Stopped saving deck readings: could not write the file (%s)." % e)
+                return
+            self.lines += 1
+            self.size += len(line.encode("utf-8"))
+            if self.size >= REC_MAX_BYTES:
+                self._close("Stopped saving deck readings: the file reached %d MB." % (REC_MAX_BYTES // 1048576))
+
+    def _close(self, note=""):
+        f, self.f = self.f, None
+        self.note = note
+        self.run_id += 1
+        if note:
+            log("Monitor", "info", note)
+        try:
+            f.close()
+        except Exception:
+            pass
+
+    def start(self):
+        with self.lock:
+            if self.f is not None:
+                return
+            os.makedirs(REC_DIR, exist_ok=True)
+            self.name = time.strftime("kipro-readings-%Y%m%d-%H%M%S.jsonl")
+            self.f = open(os.path.join(REC_DIR, self.name), "a", encoding="utf-8")
+            self.since, self.lines, self.size, self.note = time.time(), 0, 0, ""
+            self.last, self.full = {}, {}
+            self.run_id += 1
+        self.write(None, "start", version=VERSION, poll_seconds=CONFIG.get("poll_seconds", 2))
+        log("Monitor", "info", "Saving deck readings to a file")
+        self.cover()
+
+    def stop(self):
+        if self.f is None:
+            return
+        self.write(None, "stop")
+        with self.lock:
+            if self.f is not None:
+                self._close()
+        log("Monitor", "info", "Stopped saving deck readings")
+
+    def forget(self, did):
+        with self.lock:
+            self.full.pop(did, None)
+            for k in [k for k in self.last if k[0] == did]:
+                del self.last[k]
+
+    def cover(self):
+        """Note the deck list, and start a complete read of any deck that has not had one."""
+        if self.f is None:
+            return
+        self.write(None, "decks", once="decks",
+                   decks=[{"id": d["id"], "name": d["name"], "host": d["host"]} for d in CONFIG["devices"]])
+        for did, deck in list(DECKS.items()):
+            if did not in self.full:
+                self.full[did] = "waiting"
+                threading.Thread(target=self.full_read, args=(deck, self.run_id), daemon=True).start()
+
+    def full_read(self, deck, run_id):
+        """One slow pass over every parameter the deck lists. It holds off while the deck is recording."""
+        did, host = deck.cfg["id"], deck.cfg["host"]
+
+        def live():
+            return self.run_id == run_id and self.f is not None and not deck.stop.is_set()
+
+        def clear():                         # answering, and not recording
+            with deck.lock:
+                return deck.online is True and not is_recording(deck.values)
+
+        def hold():
+            while live() and not clear():
+                self.full[did] = "waiting"
+                deck.stop.wait(2)
+            if live():
+                self.full[did] = "reading"
+            return live()
+
+        if not hold():
+            return
+        try:
+            text = http_get(host, "/descriptors", 10)
+        except Exception as e:
+            self.write(deck, "descriptors", error=why(e))
+            self.full[did] = "failed"
+            return
+        self.write(deck, "descriptors", text=text)
+        ids = []
+        for it in descriptor_items(text):
+            if re.fullmatch(r"\w+", it["id"]) and it["id"] not in ids:
+                ids.append(it["id"])
+        missed = 0
+        for pid in ids:
+            if not hold():
+                return
+            try:
+                self.write(deck, "full", param=pid, text=http_get(host, "/config?action=get&paramid=" + pid, 2.5))
+            except Exception as e:
+                missed += 1
+                self.write(deck, "full", param=pid, error=why(e))
+            deck.stop.wait(FULL_GAP)
+        self.write(deck, "full_done", count=len(ids), missed=missed)
+        self.full[did] = "done" if ids else "failed"
+
+    def status(self):
+        full = [self.full.get(did, "waiting") for did in DECKS] if self.on else []
+        return {"on": self.on, "name": self.name, "since": self.since, "lines": self.lines, "bytes": self.size,
+                "note": self.note, "decks": len(full), "full_done": full.count("done"),
+                "full_reading": full.count("reading"), "full_waiting": full.count("waiting"),
+                "full_failed": full.count("failed")}
+
+    def files(self):
+        out = []
+        try:
+            for n in os.listdir(REC_DIR):
+                if REC_NAME_RE.match(n):
+                    st = os.stat(os.path.join(REC_DIR, n))
+                    out.append({"name": n, "bytes": st.st_size, "t": st.st_mtime})
+        except OSError:
+            pass
+        return sorted(out, key=lambda x: x["name"], reverse=True)[:30]
+
+
+REC = Recorder()
+
+
 class NotAKiPro(Exception):
     pass
 
@@ -339,11 +663,19 @@ class Deck:
         self.media_hist = {}        # (drive, unit) -> times the reading dropped during this recording
         self.cmp = None             # what this deck records, for comparing with the other decks
         self.mismatch = []          # warnings from that comparison
+        self.ev_saved = {}          # param id -> when one of its events was last saved to the readings file
+        self.tracked = False        # False until this deck has been looked at once
+        self.rec_clip = ""          # clip name read while the current record runs, for the show report
         self.snapshot = self.build_snapshot()
 
     # ---- reading the deck -------------------------------------------------
     def get_param(self, pid):
-        text = http_get(self.cfg["host"], "/config?action=get&paramid=" + pid, 2.5)
+        try:
+            text = http_get(self.cfg["host"], "/config?action=get&paramid=" + pid, 2.5)
+        except Exception as e:
+            REC.write(self, "read", once=pid, param=pid, error=why(e))
+            raise
+        REC.write(self, "read", once=pid, param=pid, text=text)
         data = parse_json(text)
         if isinstance(data, dict) and "value" in data:
             return {"value": str(data.get("value", "")), "text": str(data.get("value_name", "") or "")}
@@ -379,36 +711,17 @@ class Deck:
         except Exception as e:
             self.scan_note = "Could not read this deck's parameter list (%s)." % type(e).__name__
             return
-        items = []
-        data = parse_json(text)
-        if data is not None:                     # JSON list of descriptors
-            stack = [data]
-            while stack:
-                x = stack.pop()
-                if isinstance(x, dict):
-                    if "param_id" in x:
-                        items.append({"id": str(x["param_id"]), "name": str(x.get("param_name") or ""),
-                                      "type": str(x.get("param_type") or ""), "ro": None})
-                    else:
-                        stack.extend(x.values())
-                elif isinstance(x, list):
-                    stack.extend(x)
-        else:                                    # the text page a Ki Pro serves: "Paramid: ... Name: ... Access: ..."
-            plain = html.unescape(re.sub(r"<[^>]+>", "\n", text))
-            for block in re.split(r"(?=Paramid:?\s*eParamID_)", plain):
-                m = re.match(r"Paramid:?\s*(eParamID_\w+)", block)
-                if not m:
-                    continue
-
-                def field(k):
-                    f = re.search(r"\b%s:?[ \t]*\n?[ \t]*([^\n]+)" % k, block)
-                    return f.group(1).strip() if f else ""
-                items.append({"id": m.group(1), "name": field("Name"), "type": field("Type"),
-                              "ro": field("Access").lower().startswith("read only")})
+        items = descriptor_items(text)
         found = known_extras()
+        audio = 0
         for it in items:
             pid = it["id"]
             if pid in CORE or pid == P_TC or pid in found or "protobuf" in it["type"].lower():
+                continue
+            if "audio" in pid.lower() and not ALARM_RE.search(pid):
+                if audio < MAX_AUDIO:        # a setting or a readout: reading either is still only a read
+                    audio += 1
+                    found[pid] = {"label": it["name"] or pid.replace("eParamID_", ""), "kind": "audio"}
                 continue
             if it["ro"] is False:                # a setting, not a readout
                 continue
@@ -419,7 +732,7 @@ class Deck:
                 kind = "alarm"
             if kind:
                 found[pid] = {"label": it["name"] or pid.replace("eParamID_", ""), "kind": kind}
-            if len(found) >= MAX_EXTRAS + len(known_extras()):
+            if len(found) >= MAX_EXTRAS + audio + len(known_extras()):
                 break
         with self.lock:
             self.extras = found
@@ -488,12 +801,18 @@ class Deck:
             values = dict(self.values)
             extras = dict(self.extras)
         rec = is_recording(values)
+        tc = values.get(P_TTC, {}).get("value") or self.tc
         if rec and self.rec_since is None:
             self.rec_since, self.media_hist, self.tc_changed_at = now, {}, now
+            self.rec_clip = ""
+            history({"kind": "roll", "deck": self.cfg["name"], "tc": tc, "late": not self.tracked})
+        if rec:
+            self.rec_clip = values.get(P_CLIP, {}).get("value", "") or self.rec_clip
         if not rec and self.rec_since is not None:
             self.learn_rates()
             self.rec_since, self.notrec_since = None, now
-        tc = values.get(P_TTC, {}).get("value") or self.tc
+            history({"kind": "cut", "deck": self.cfg["name"], "tc": tc, "clip": self.rec_clip})
+        self.tracked = True
         if tc != self.tc_last:
             if self.tc_last:
                 self.tc_live = True
@@ -536,6 +855,7 @@ class Deck:
                 if not self.fails:
                     self.track()
                 self.evaluate()
+                REC.write(self, "online", once="online", online=self.online, error=self.error)
             except Exception as e:           # never let one deck's thread die
                 self.error = "Monitor error: %s" % e
             cycle += 1
@@ -558,6 +878,15 @@ class Deck:
                     for e in ev:
                         if isinstance(e, dict) and e.get("param_id") == P_TC and e.get("str_value"):
                             self.tc = str(e["str_value"])
+                    if REC.on and ev:        # at most one saved event per parameter per second
+                        keep = {}
+                        for e in ev:
+                            keep[str(e.get("param_id")) if isinstance(e, dict) else ""] = e
+                        keep = [e for k, e in keep.items() if t0 - self.ev_saved.get(k, 0) >= 1]
+                        for e in keep:
+                            self.ev_saved[str(e.get("param_id")) if isinstance(e, dict) else ""] = t0
+                        if keep:
+                            REC.write(self, "event", events=keep)
                     self.stop.wait(0.5 if time.time() - t0 < 0.05 else 0.05)
             except Exception:
                 self.stop.wait(10)
@@ -662,7 +991,7 @@ class Deck:
                                    "msg": flags[p][1] if all(w in flags[p][1].lower() for w in label.lower().split())
                                    else (label + (": " + flags[p][1] if flags[p][1] else ""))})
             for p, x in extras.items():
-                if p in ignore or p not in values or x["kind"] in ("media", "info", "cfg", "slot", "flag"):
+                if p in ignore or p not in values or x["kind"] in ("media", "info", "cfg", "slot", "flag", "audio"):
                     continue
                 v = values[p]
                 shown = (v["text"] or v["value"]).strip()
@@ -803,7 +1132,7 @@ class Deck:
         params = [{"id": p, "label": extras[p]["label"], "kind": extras[p]["kind"],
                    "value": show(p) if p in values else None,
                    "ignored": p in ignore} for p in extras
-                  if extras[p]["kind"] != "cfg" and p in values]
+                  if extras[p]["kind"] not in ("cfg", "audio") and p in values]
         level = "crit" if any(a["level"] == "crit" for a in alerts) else ("warn" if alerts else "ok")
         return {
             "id": cfg["id"], "name": cfg["name"], "host": cfg["host"], "expect": cfg.get("expect", True),
@@ -820,6 +1149,8 @@ class Deck:
             "fit": fit, "fit_ok": fit_ok, "compare": cfg.get("compare", True),
             "sources": [{"id": q, "label": extras[q]["label"], "value": txt(q)} for q in extras
                         if extras[q]["kind"] == "cfg" and q in values] if self.online else [],
+            "audio": [{"id": q, "label": extras[q]["label"], "value": txt(q)} for q in extras
+                      if extras[q]["kind"] == "audio" and q in values] if self.online else [],
         }
 
     def evaluate(self):
@@ -858,6 +1189,7 @@ def sync_decks():
         if did not in wanted or DECKS[did].cfg["host"] != wanted[did]["host"]:
             DECKS[did].stop.set()
             del DECKS[did]
+            REC.forget(did)
     for did, d in wanted.items():
         if did in DECKS:
             DECKS[did].cfg = d
@@ -866,6 +1198,7 @@ def sync_decks():
             DECKS[did] = deck
             threading.Thread(target=deck.run, daemon=True).start()
             threading.Thread(target=deck.run_timecode, daemon=True).start()
+    REC.cover()
 
 
 def rolling_decks():
@@ -1107,11 +1440,52 @@ class Handler(BaseHTTPRequestHandler):
                 "look": CONFIG.get("look") if CONFIG.get("look") in LOOKS else LOOKS[0],
                 "decks": [DECKS[i].snapshot for i in order if i in DECKS],
                 "log": list(LOG)[:80],
+                "rec": REC.status(),
             })
         elif path == "/api/preflight":
             self.send(200, preflight())
         elif path == "/api/nets":
             self.send(200, {"prefixes": local_prefixes()})
+        elif path in ("/api/report", "/api/report.csv"):
+            day = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query).get("day", [""])[0]
+            rep = build_report(read_history(), day, [d["name"] for d in CONFIG["devices"]])
+            if path.endswith(".csv"):
+                data = ("\ufeff" + report_csv(rep)).encode("utf-8")       # the mark lets Excel read the accents
+                self.send_response(200)
+                self.send_header("Content-Type", "text/csv; charset=utf-8")
+                self.send_header("Content-Disposition", 'attachment; filename="kipro-show-report-%s.csv"' % rep["day"])
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(data)
+            else:
+                rep["poll_seconds"] = CONFIG.get("poll_seconds", 2)
+                self.send(200, rep)
+        elif path == "/report":
+            self.send(200, REPORT_PAGE.encode("utf-8"), "text/html; charset=utf-8")
+        elif path == "/api/recordings":
+            self.send(200, {"files": REC.files(), "folder": REC_DIR})
+        elif path == "/api/recording":
+            name = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query).get("name", [""])[0]
+            if not REC_NAME_RE.match(name):
+                return self.send(404, {"error": "not found"})
+            try:
+                with open(os.path.join(REC_DIR, name), "rb") as f:
+                    left = os.fstat(f.fileno()).st_size      # the file may still be growing: send what is there now
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Disposition", 'attachment; filename="%s"' % name)
+                    self.send_header("Content-Length", str(left))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    while left > 0:
+                        chunk = f.read(min(65536, left))
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                        left -= len(chunk)
+            except OSError:
+                self.send(404, {"error": "not found"})
         else:
             self.send(404, {"error": "not found"})
 
@@ -1171,6 +1545,13 @@ class Handler(BaseHTTPRequestHandler):
                         CONFIG["media_warn_pct"] = max(1, min(90, int(body["media_warn_pct"])))
                     except (TypeError, ValueError):
                         return self.send(400, {"error": "Media warning must be a number from 1 to 90."})
+            elif path == "/api/record":
+                want = bool(body.get("on"))
+                try:
+                    REC.start() if want else REC.stop()
+                except OSError as e:
+                    return self.send(400, {"error": "Could not create the file for deck readings: %s" % e})
+                CONFIG["record"] = want
             elif path == "/api/deck":
                 d = next((x for x in CONFIG["devices"] if x["id"] == str(body.get("id"))), None)
                 if not d:
@@ -1386,7 +1767,8 @@ html[data-look=table]{--bg:#fff; --text:#111; --dim:#666; --box:#f3f3f3; --line:
 <div id="cols"><span>Deck</span><span>State</span><span>Timecode</span><span>Format</span><span>Clip</span><span>Media</span><span>Alerts</span></div>
 <main id="wall"></main>
 <div id="empty" hidden><p>No decks yet.</p><button id="find0">Find Ki Pros on this network</button></div>
-<section><h2>Recent events</h2><div id="log"></div></section>
+<section><h2>Recent events</h2><div id="log"></div>
+<p style="margin:12px 0 0"><a href="/report" style="color:var(--text)">Show report: every record and alert, by day</a></p></section>
 <div id="ver"></div>
 
 <dialog id="dlgDecks"><h3>Decks and settings</h3>
@@ -1406,6 +1788,11 @@ html[data-look=table]{--bg:#fff; --text:#111; --dim:#666; --box:#f3f3f3; --line:
   <label class="chk" style="margin-top:12px"><input type="checkbox" id="auto"><span>Arm automatically<small>Arms when the decks start recording and disarms when they all stop. A single deck that stops still alerts.</small></span></label>
   <p style="margin-top:12px">Look, for everyone viewing:</p>
   <select id="look"><option value="showpocket">Show Pocket</option><option value="multiview">Multiviewer</option><option value="rack">Rack</option><option value="table">Table</option></select>
+  <h2>Save deck readings, for testing</h2>
+  <p>Keeps a file on the monitor computer of everything the decks report, so the monitor can be tested later without them. It only reads. Each deck also gets one slow, complete read of all its settings, which waits while that deck is recording.</p>
+  <div class="row" style="justify-content:flex-start;margin-top:0"><button id="rec" type="button">Start saving</button></div>
+  <p id="recInfo" style="margin-top:8px"></p>
+  <div id="recFiles"></div>
   <div class="err" id="err"></div>
   <div class="row"><button class="quiet" id="cancel">Cancel</button><button id="save">Save</button></div>
 </dialog>
@@ -1458,7 +1845,8 @@ function render(){
   const crit=S.decks.filter(d=>d.level==='crit').length, warn=S.decks.filter(d=>d.level==='warn').length;
   $('counts').innerHTML=`${rec} of ${n} recording<small>${off?off+' offline, ':''}${crit} alert${crit===1?'':'s'}, ${warn} warning${warn===1?'':'s'}${S.armed?'':(S.auto_held?' (disarmed by hand until all decks stop)':(S.auto_arm?' (will arm when the decks roll)':' (not armed)'))}</small>`;
   document.documentElement.dataset.look=S.look;
-  $('ver').textContent='Ki Pro Monitor v'+S.version+'. Watch-only: it never sends a command to a deck.';
+  $('ver').textContent='Ki Pro Monitor v'+S.version+'. Watch-only: it never sends a command to a deck.'+(S.rec.on?' Saving deck readings to a file.':'');
+  recInfo();
   $('arm').textContent=S.armed?'Armed':'Arm'; $('arm').classList.toggle('on',S.armed); $('arm').setAttribute('aria-pressed',S.armed);
   const keys=critKeys(); for(const k of [...acked]) if(!keys.includes(k)) acked.delete(k);
   const fresh=keys.filter(k=>!acked.has(k)); const freshIds=new Set(fresh.map(k=>k.split('|')[0]));
@@ -1472,6 +1860,22 @@ function render(){
   window._alarm=fresh.length>0;
 }
 
+const mb=b=>b<104858?(b/1024).toFixed(0)+' KB':(b/1048576).toFixed(1)+' MB';
+function recInfo(){
+  const r=S.rec; $('rec').textContent=r.on?'Stop saving':'Start saving';
+  let t=r.note||'';
+  if(r.on){ t='Saving since '+new Date(r.since*1000).toLocaleTimeString([], {hour12:false,hour:'2-digit',minute:'2-digit'})+'. '+r.lines.toLocaleString()+' readings, '+mb(r.bytes)+'.';
+    if(r.decks){ t+=' Complete read done on '+r.full_done+' of '+r.decks+' decks.';
+      if(r.full_reading) t+=' Reading '+r.full_reading+' now.';
+      if(r.full_waiting) t+=' Waiting on '+r.full_waiting+': recording, or not answering.';
+      if(r.full_failed) t+=' '+r.full_failed+' gave no list of settings.'; }
+    else t+=' No decks in the list yet.'; }
+  $('recInfo').textContent=t;
+}
+async function recFiles(){
+  let r; try{ r=await (await fetch('/api/recordings',{cache:'no-store'})).json(); }catch(e){ return; }
+  $('recFiles').innerHTML=r.files.length?'<p>Saved files, newest first. Choose one to download it.</p>'+r.files.map(f=>`<div style="padding:6px 0;border-top:1px solid var(--line)"><a style="color:var(--text)" href="/api/recording?name=${esc(f.name)}" download>${esc(f.name)}</a> <span class="note">${mb(f.bytes)}</span></div>`).join(''):'';
+}
 async function tick(){
   try{
     const r=await fetch('/api/status',{cache:'no-store'}); S=await r.json(); misses=0; $('link').style.display='none'; render();
@@ -1494,7 +1898,8 @@ $('arm').onclick=async()=>{ if(!S) return;
   if(S.armed && !confirm('Disarm? Decks that stop recording will no longer alert.')) return;
   await post('/api/settings',{armed:!S.armed}).catch(e=>alert(e.message)); tick(); };
 
-$('edit').onclick=()=>{ $('txt').value=(S?S.decks:[]).map(d=>d.name+', '+d.host).join('\n'); $('warn').value=S?S.media_warn_pct:15; $('warnmin').value=S?S.media_warn_min:20; $('plan').value=(S&&S.show_minutes)?Math.floor(S.show_minutes/60)+':'+String(S.show_minutes%60).padStart(2,'0'):''; $('auto').checked=S?S.auto_arm:true; $('look').value=S?S.look:'showpocket'; $('found').textContent=''; $('err').textContent=''; $('dlgDecks').showModal(); };
+$('edit').onclick=()=>{ $('txt').value=(S?S.decks:[]).map(d=>d.name+', '+d.host).join('\n'); $('warn').value=S?S.media_warn_pct:15; $('warnmin').value=S?S.media_warn_min:20; $('plan').value=(S&&S.show_minutes)?Math.floor(S.show_minutes/60)+':'+String(S.show_minutes%60).padStart(2,'0'):''; $('auto').checked=S?S.auto_arm:true; $('look').value=S?S.look:'showpocket'; $('found').textContent=''; $('err').textContent=''; recFiles(); $('dlgDecks').showModal(); };
+$('rec').onclick=async()=>{ if(!S) return; $('err').textContent=''; try{ await post('/api/record',{on:!S.rec.on}); await tick(); recFiles(); }catch(e){ $('err').textContent=e.message; } };
 $('cancel').onclick=()=>$('dlgDecks').close();
 $('look').onchange=()=>{document.documentElement.dataset.look=$('look').value;};   // preview before saving
 $('dlgDecks').addEventListener('close',()=>{if(S)document.documentElement.dataset.look=S.look;});
@@ -1556,6 +1961,8 @@ function fillDeck(force){
   } else h+=`<p>${esc(d.scan_note|| (d.scanned?'This deck lists no extra alarm or media readouts.':'Deck parameters have not been read yet.'))}</p>`;
   if(d.sources.length){ h+='<h2>Where the format and codec come from</h2><p>Every recording setting read from this deck. Compare with its front panel if the tile looks wrong.</p>';
     for(const q of d.sources) h+=`<div class="chk" style="display:block;padding:6px 0;border-top:1px solid var(--line)">${esc(q.label)}: <b>${esc(q.value||'blank')}</b><small class="pid" style="display:block;color:var(--dim)">${esc(q.id)}</small></div>`; }
+  if(d.audio.length){ h+='<h2>Audio settings read from this deck</h2><p>Shown only. These never raise an alert, because nobody has yet checked them against a real deck.</p>';
+    for(const q of d.audio) h+=`<div class="chk" style="display:block;padding:6px 0;border-top:1px solid var(--line)">${esc(q.label)}: <b>${esc(q.value||'blank')}</b><small class="pid" style="display:block;color:var(--dim)">${esc(q.id)}</small></div>`; }
   $('dBody').innerHTML=h;
   $('exp').onchange=e=>post('/api/deck',{id:d.id,expect:e.target.checked}).catch(x=>alert(x.message));
   $('cmpc').onchange=e=>post('/api/deck',{id:d.id,compare:e.target.checked}).catch(x=>alert(x.message));
@@ -1628,6 +2035,60 @@ def tell(msg, error=False):
         except Exception:
             pass
 
+REPORT_PAGE = r"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Show report - Ki Pro Monitor</title>
+<style>
+:root{--bg:#141210;--text:#f2efe9;--dim:#a39c90;--line:#3a352f;--red:#ff8a7a;--amber:#f0b24a}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--text);font:16px/1.4 system-ui,-apple-system,"Segoe UI",sans-serif}
+h1{font-size:1.5rem;margin:0 0 4px} h2{font-size:1.1rem;margin:26px 0 2px}
+p{color:var(--dim);margin:4px 0 10px} a{color:var(--text)}
+.bar{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:12px 0}
+button,select{font:inherit;background:transparent;color:var(--text);border:1px solid var(--line);border-radius:6px;padding:9px 12px}
+.scroll{overflow-x:auto}
+table{border-collapse:collapse;width:100%;min-width:640px;font-size:.92rem}
+table.takes{table-layout:fixed;min-width:760px} table.takes th:nth-child(1){width:19%} table.takes th:nth-child(n+2):nth-child(-n+4){width:9%} table.takes th:nth-child(5),table.takes th:nth-child(6){width:12%}
+table.takes td{overflow-wrap:anywhere}
+th,td{text-align:left;padding:7px 10px 7px 0;border-top:1px solid var(--line);vertical-align:top}
+th{color:var(--dim);font-weight:600;border-top:0}
+td.n{font-variant-numeric:tabular-nums;white-space:nowrap}
+.crit{color:var(--red)} .warn{color:var(--amber)} .ok{color:var(--dim)}
+@media print{ :root{--bg:#fff;--text:#000;--dim:#444;--line:#bbb;--red:#a00;--amber:#850} .bar{display:none} body{padding:0} table{min-width:0} }
+</style></head><body>
+<h1>Show report</h1>
+<p id="sub"></p>
+<div class="bar"><select id="day" aria-label="Day"></select><button id="print">Print or save as PDF</button><a id="csv" href="#">Download as a spreadsheet</a><a href="/">Back to the monitor</a></div>
+<div id="out"></div>
+<p id="foot"></p>
+<script>
+const $=id=>document.getElementById(id);
+const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const clock=t=>t?new Date(t*1000).toLocaleTimeString([], {hour12:false}):'';
+const len=s=>{ if(s==null) return ''; s=Math.round(s); return Math.floor(s/3600)+':'+String(Math.floor(s%3600/60)).padStart(2,'0')+':'+String(s%60).padStart(2,'0'); };
+async function load(day){
+  let r; try{ r=await (await fetch('/api/report?day='+encodeURIComponent(day||''),{cache:'no-store'})).json(); }catch(e){ $('out').innerHTML='<p>Could not reach the monitor computer.</p>'; return; }
+  $('day').innerHTML=(r.days.length?r.days:[r.day]).map(d=>`<option ${d===r.day?'selected':''}>${d}</option>`).join('');
+  $('csv').href='/api/report.csv?day='+r.day;
+  const n=r.decks.reduce((a,d)=>a+d.takes.length,0);
+  $('sub').textContent=new Date(r.day+'T12:00:00').toLocaleDateString([], {weekday:'long',year:'numeric',month:'long',day:'numeric'})+'. '+(n?n+' record'+(n===1?'':'s')+' on '+r.decks.length+' deck'+(r.decks.length===1?'':'s')+'.':'Nothing was recorded on this day.');
+  let h='';
+  for(const d of r.decks){
+    const total=d.takes.reduce((a,t)=>a+(t.secs||0),0);
+    h+=`<h2>${esc(d.name)}</h2><p>${d.takes.length} record${d.takes.length===1?'':'s'}, ${len(total)} in total</p><div class="scroll"><table class="takes"><tr><th>Clip</th><th>Started</th><th>Stopped</th><th>Length</th><th>Timecode in</th><th>Timecode out</th><th>Alerts during the record</th></tr>`;
+    for(const t of d.takes) h+=`<tr><td>${esc(t.clip||'')}</td><td class="n">${clock(t.start)}</td><td class="n">${clock(t.end)}</td><td class="n">${len(t.secs)}</td><td class="n">${esc(t.tc_in)}</td><td class="n">${esc(t.tc_out)}</td><td>${t.alerts.map(a=>clock(a.t)+' '+esc(a.msg)).join('<br>')||'None'}${t.note?'<br><span class="ok">'+esc(t.note)+'</span>':''}</td></tr>`;
+    h+='</table></div>';
+  }
+  h+='<h2>Alerts and warnings</h2>';
+  h+=r.alerts.length?'<div class="scroll"><table><tr><th>Time</th><th>Deck</th><th>What happened</th></tr>'+r.alerts.map(a=>`<tr><td class="n">${clock(a.t)}</td><td>${esc(a.deck)}</td><td class="${esc(a.level)}">${esc(a.msg)}</td></tr>`).join('')+'</table></div>':'<p>None on this day.</p>';
+  $('out').innerHTML=h;
+  $('foot').textContent='Times are from the monitor computer. Each deck is read every '+r.poll_seconds+' seconds, so starts, stops and timecode can be up to '+r.poll_seconds+' seconds late. This report is new and has not yet been checked against real decks: compare a few clips with the decks before relying on it.';
+}
+$('day').onchange=()=>load($('day').value);
+$('print').onclick=()=>window.print();
+load('');
+</script></body></html>
+"""
+
 
 def selftest(gui):
     """Used by the automated build to prove a packaged copy really starts. Touches no settings."""
@@ -1639,6 +2100,8 @@ def selftest(gui):
     assert "Ki Pro Monitor" in page, "page did not load"
     assert status["version"] == VERSION and status["decks"] == [], "status did not load"
     assert decode_alarm("CAEQAA==") == (True, "") and decode_alarm("CAAQAA==") == (False, ""), "alarm decode"
+    assert "Show report" in http_get("127.0.0.1:%d" % port, "/report", 5), "report page did not load"
+    assert json.loads(http_get("127.0.0.1:%d" % port, "/api/report", 5))["decks"] == [], "report did not load"
     if gui:
         run_window("http://localhost:%d" % port, "http://192.168.1.32:%d" % port, close_after_ms=1500)
     srv.shutdown()
@@ -1685,9 +2148,15 @@ def main():
         sys.exit(1)
 
     load_config()
+    history_open()
     if CONFIG.get("auto_arm", True):
         CONFIG["armed"] = False          # auto-arm decides once it sees what the decks are doing
     sync_decks()
+    if CONFIG.get("record"):                 # it was saving deck readings when it last closed: carry on in a new file
+        try:
+            REC.start()
+        except OSError as e:
+            log("Monitor", "info", "Could not carry on saving deck readings: %s" % e)
     threading.Thread(target=supervise, daemon=True).start()
     url_local = "http://localhost:%d" % port
     url_lan = "http://%s:%d" % (lan_ip(), port)

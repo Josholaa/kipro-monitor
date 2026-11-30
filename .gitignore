@@ -3,3 +3,4 @@ build/
 __pycache__/
 kipro_monitor_config.json*
 *.zip
+recordings/

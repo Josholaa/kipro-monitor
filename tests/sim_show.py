@@ -43,12 +43,13 @@ def make(st):
             s.out('{}',404)
     return H
 NAMES={11:"KP Ultra 1 Main",12:"KP Ultra 2 Backup",13:"KP Ultra 3 ISO",14:"KP GO 1",15:"KP GO 2",16:""}
-for n,k in zip((11,12,13,14,15,16),'uuuggu'):
-    st=St(k); st.sys=NAMES[n]; threading.Thread(target=ThreadingHTTPServer(('127.0.0.%d'%n,9500),make(st)).serve_forever,daemon=True).start()
 class Other(BaseHTTPRequestHandler):
     def log_message(s,*a): pass
     def do_GET(s):
         b=b'{"status":"ok","value":1}' if s.server.server_address[0].endswith('.21') else b'<html>printer</html>'
         s.send_response(200); s.send_header('Content-Length',str(len(b))); s.end_headers(); s.wfile.write(b)
-for n in (20,21): threading.Thread(target=ThreadingHTTPServer(('127.0.0.%d'%n,9500),Other).serve_forever,daemon=True).start()
-time.sleep(420)
+if __name__=="__main__":
+    for n,k in zip((11,12,13,14,15,16),'uuuggu'):
+        st=St(k); st.sys=NAMES[n]; threading.Thread(target=ThreadingHTTPServer(('127.0.0.%d'%n,9500),make(st)).serve_forever,daemon=True).start()
+    for n in (20,21): threading.Thread(target=ThreadingHTTPServer(('127.0.0.%d'%n,9500),Other).serve_forever,daemon=True).start()
+    time.sleep(420)

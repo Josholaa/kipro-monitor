@@ -20,6 +20,17 @@ monitor makes to a deck are reads: `GET /config?action=get&paramid=…`, `GET /d
 - **Bump `VERSION` for every change a user would notice.** Pushing without a bump replaces the files on
   the existing release.
 - `tests/` holds simulated decks and the checks that run against them.
+- `python3 demo.py` runs the real monitor against six pretend decks, with buttons that make them roll, stop,
+  lose video and so on. The owner has no Ki Pro at home, so show him each new feature working there.
+- **Show report** (`/report`, `build_report`): record starts and stops and every event are kept in a history
+  file next to the settings, and turned into a per-day report with a spreadsheet download.
+- **Audio settings** (`kind: "audio"`): whatever a deck's own list calls audio is shown in the tile detail
+  view. Shown only. Nothing about audio may alert until a readings file from a real deck shows what it means.
+- **Saving deck readings** (`Recorder`, under Decks on the page): writes what the decks answer to a
+  `kipro-readings-….jsonl` file, one line of JSON per reading, only when a reading changes. It also makes one
+  slow, complete read of every parameter a deck lists, and holds that off while the deck is recording.
+  `python3 tests/replay_decks.py <file>` plays a file back as pretend decks. This is how real deck behaviour
+  gets home from a show site, so ask the owner for a file whenever he has had decks in front of him.
 
 ## How it works
 
@@ -54,14 +65,17 @@ Learned on real hardware. Do not re-guess these.
 - **GO, video:** per channel, `eParamID_Channel_N_InputFormat`, skipping channels where
   `eParamID_ChNEnable` is off.
 
-Not yet seen on real decks, so treat as unproven: the unformatted-media and other media alarms, the GO's
+Not yet seen on real decks, so treat as unproven: the show report's clip names and timecode, every audio
+setting, saving deck readings (how long a complete read takes on a
+real deck, and how busy the event stream is), the unformatted-media and other media alarms, the GO's
 per-channel and per-port alarms, the stuck-timecode check, the network search, and the time-left and
 space-for-the-show estimates.
 
 ## Testing
 
 `bash tests/run_all.sh` starts simulated decks, runs the monitor against them with a throwaway settings
-file, and checks the behaviour. It takes about eight minutes. Run it before pushing.
+file, and checks the behaviour. It takes about ten minutes. On a Mac the show round needs extra
+loopback addresses first; the script says how if they are missing. Run it before pushing.
 
 The simulators only prove the logic. Whether a reading is the right one can only be checked against real
 decks, which are reachable only from a session running on a computer on the show network. When a change

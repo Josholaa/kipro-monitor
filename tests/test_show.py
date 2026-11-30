@@ -11,7 +11,10 @@ ok=True
 def check(name,cond,extra=''):
     global ok; ok&=bool(cond); print(('PASS ' if cond else 'FAIL ')+name,extra); sys.stdout.flush()
 post('/api/devices',{'text':'\n'.join('D%d, 127.0.0.%d:9500'%(n,n) for n in IPS)}); time.sleep(11)
-s=st(); check('1 matching decks: no mismatch', all(not mis(s,i) for i in range(6)), [al(s,i) for i in range(6)])
+s=st(); dead=['D%d'%n for i,n in enumerate(IPS) if 'No response from deck' in al(s,i)]
+check('0 all six simulated decks answering', not dead, 'no answer from: '+', '.join(dead) if dead else '')
+if dead: print('SOME FAILED: the simulated decks are not running, so nothing else was checked'); sys.exit(1)
+check('1 matching decks: no mismatch', all(not mis(s,i) for i in range(6)), [al(s,i) for i in range(6)])
 ctl(12,s_fmt='1920x1080i 59.94'); time.sleep(11); s=st()
 check('2 odd format flagged', mis(s,1)==['Format differs: 1080i59.94 here, 1080p59.94 on the other decks'] and not any(mis(s,i) for i in (0,2,3,4,5)), mis(s,1))
 ctl(13,s_enc='ProRes 422'); ctl(15,s_enc='High'); time.sleep(11); s=st()
