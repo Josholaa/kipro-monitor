@@ -206,10 +206,19 @@ def known_extras():
     for n in range(1, 5):
         out["eParamID_Channel_%d_InputFormat" % n] = {"label": "Channel %d input" % n, "kind": "input", "n": n}
         out["eParamID_Ch%dEnable" % n] = {"label": "Channel %d enabled" % n, "kind": "cfg", "n": n}
-        for part in ("Encode_Profile", "Encode_BitDepth", "Chroma_Subsampling"):
-            out["eParamID_Channel_%d_%s" % (n, part)] = {"label": "Channel %d %s" % (n, part), "kind": "cfg", "n": n}
-    for pid in ("eParamID_EncodeType", "eParamID_FileFormat", "eParamID_FileType"):     # what is being recorded
-        out[pid] = {"label": pid, "kind": "cfg"}
+        for part, what in (("Encode_Profile", "encode quality"), ("Encode_BitDepth", "bit depth"), ("Chroma_Subsampling", "sampling")):
+            out["eParamID_Channel_%d_%s" % (n, part)] = {"label": "Channel %d %s" % (n, what), "kind": "cfg", "n": n}
+        # Ki Pro Ultra in multi-channel mode keeps an Encode Type per channel
+        out["eParamID_EncodeType_MultiChnl_Ch%d" % n] = {"label": "Channel %d Encode Type" % n, "kind": "cfg"}
+        out["eParamID_EncodeType_High_FR_MultiChnl_Ch%d" % n] = {"label": "Channel %d Encode Type, high frame rates" % n, "kind": "cfg"}
+        out["eParamID_EncodeType_Low_FR_MultiChnl_Ch%d" % n] = {"label": "Channel %d Encode Type, low frame rates" % n, "kind": "cfg"}
+    for pid, label in (("eParamID_EncodeChannels", "Encode channels"), ("eParamID_ChannelsToRecord", "Channels to record"),
+                       ("eParamID_EncodeType", "Encode Type, main setting"),
+                       ("eParamID_EncodeType_High_FR", "Encode Type, high frame rates"),
+                       ("eParamID_EncodeType_Low_FR", "Encode Type, low frame rates"),
+                       ("eParamID_FileFormat", "File format"), ("eParamID_FileFormat_Multi", "File format, multi-channel"),
+                       ("eParamID_FileType", "File type")):
+        out[pid] = {"label": label, "kind": "cfg"}
     for n in range(1, 6):
         out["eParamID_Media_Slot_%d_Remaining_Percent" % n] = {"label": "USB %d percent free" % n, "kind": "media", "n": n}
         out["eParamID_Media_Slot_%d_State" % n] = {"label": "USB %d" % n, "kind": "slot", "n": n}
@@ -220,7 +229,7 @@ BENIGN = {"", "0", "ok", "uninitialized", "off", "none", "no", "normal", "clear"
           "no alarm", "no alarms", "inactive", "disabled", "n/a", "no warning"}
 HOST_RE = re.compile(r"^[A-Za-z0-9.\-]+(:\d{1,5})?$")
 
-VERSION = "11"
+VERSION = "12"
 NOTREC_HOLD = 6.0       # with auto-arm on, a stopped deck alerts after this many seconds (lets a stop-all disarm first)
 PARTIAL_ROLL = 15.0     # auto-arm when most decks have been recording this long, so a deck that never started alerts
 TC_STUCK = 8.0          # recording but timecode frozen this long = alert
@@ -723,18 +732,39 @@ class Deck:
                 parts[1:] = [parts[1] + " " + parts[2]]
             enc = ", ".join(x for x in parts if x)
             codec = ", ".join(x for x in (ftype, enc) if x)
+            codec_sure = True
         else:                                       # Ki Pro Ultra
             detected = txt(P_INPUT)
             if detected.lower() not in not_a_format and detected != fmt:
                 fmt_in = detected
-            enc, ftype = txt("eParamID_EncodeType"), txt("eParamID_FileFormat")
+            # The Ultra keeps several Encode Type settings: a main one, one per frame-rate class, and in
+            # multi-channel mode one per channel. The main one is ignored in multi-channel mode (it can sit
+            # at its factory default, ProRes 444). Each is read alongside its frame-rate twin; if the two
+            # disagree, both are shown and the deck is left out of the codec comparison.
+            rate = re.search(r"(\d+(?:\.\d+)?)\s*$", fmt)
+            twin = "High_FR" if rate and float(rate.group(1)) > 30 else "Low_FR"
+            if txt("eParamID_EncodeChannels").lower().startswith("multi"):
+                digit = re.search(r"\d", txt("eParamID_ChannelsToRecord"))
+                count = int(digit.group(0)) if digit else 4
+                pairs = [(txt("eParamID_EncodeType_MultiChnl_Ch%d" % n), txt("eParamID_EncodeType_%s_MultiChnl_Ch%d" % (twin, n)))
+                         for n in range(1, count + 1)]
+                ftype = txt("eParamID_FileFormat_Multi") or txt("eParamID_FileFormat")
+                if fmt:
+                    fmt += ", %d channels" % count
+            else:
+                pairs = [(txt("eParamID_EncodeType"), txt("eParamID_EncodeType_" + twin))]
+                ftype = txt("eParamID_FileFormat")
+            shown = [a if (not b or a == b) else (b if not a else "%s or %s" % (a, b)) for a, b in pairs]
+            codec_sure = all(a and (not b or a == b) for a, b in pairs)
+            enc = shown[0] if len(set(shown)) == 1 else ", ".join("Ch%d %s" % (n + 1, x) for n, x in enumerate(shown) if x)
             codec = ", ".join(x for x in (enc, ftype) if x)
 
         model = "GO" if slots else "Ultra"
         sig = "%s|%s|%s" % (model, norm_format(fmt) if fmt else "", codec)
         self.cmp = None
         if self.online and cfg.get("compare", True):
-            self.cmp = {"model": model, "sig": sig, "format": norm_format(fmt) if fmt else "", "codec": enc, "file": ftype}
+            self.cmp = {"model": model, "sig": sig, "format": norm_format(fmt) if fmt else "",
+                        "codec": enc if codec_sure else "", "file": ftype}
             alerts.extend(self.mismatch)
 
         # will the free space last the planned record length?
@@ -786,6 +816,8 @@ class Deck:
             "format": fmt if self.online else "", "format_in": fmt_in if self.online else "",
             "codec": codec if self.online else "",
             "fit": fit, "fit_ok": fit_ok, "compare": cfg.get("compare", True),
+            "sources": [{"id": q, "label": extras[q]["label"], "value": txt(q)} for q in extras
+                        if extras[q]["kind"] == "cfg" and q in values] if self.online else [],
         }
 
     def evaluate(self):
@@ -1520,6 +1552,8 @@ function fillDeck(force){
     const what={status:'Alerts on a fault',input:'Alerts on no video',alarm:'Warns when active',media:'Media level',info:'Shown only, never alerts',slot:'Shown only',flag:'Alerts when the deck raises it'};
     for(const p of d.params) h+=`<label class="chk"><input type="checkbox" class="ign" value="${esc(p.id)}" ${p.ignored?'':'checked'} ${p.kind==='info'?'disabled':''}><span>${esc(p.label)}: <b>${esc(p.value==null?'no reading':p.value)}</b><small>${esc(what[p.kind]||'')}</small><small class="pid">${esc(p.id)}</small></span></label>`;
   } else h+=`<p>${esc(d.scan_note|| (d.scanned?'This deck lists no extra alarm or media readouts.':'Deck parameters have not been read yet.'))}</p>`;
+  if(d.sources.length){ h+='<h2>Where the format and codec come from</h2><p>Every recording setting read from this deck. Compare with its front panel if the tile looks wrong.</p>';
+    for(const q of d.sources) h+=`<div class="chk" style="display:block;padding:6px 0;border-top:1px solid var(--line)">${esc(q.label)}: <b>${esc(q.value||'blank')}</b><small class="pid" style="display:block;color:var(--dim)">${esc(q.id)}</small></div>`; }
   $('dBody').innerHTML=h;
   $('exp').onchange=e=>post('/api/deck',{id:d.id,expect:e.target.checked}).catch(x=>alert(x.message));
   $('cmpc').onchange=e=>post('/api/deck',{id:d.id,compare:e.target.checked}).catch(x=>alert(x.message));
