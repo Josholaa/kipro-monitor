@@ -20,6 +20,10 @@ jobs:
           - { os: macos-latest, name: mac-apple-silicon, optional: false }
           - { os: macos-15-intel, name: mac-intel, optional: true }
           - { os: windows-latest, name: windows, optional: false }
+    env:
+      # The Mac apps are signed and sent to Apple for checking when these secrets exist. Without them the
+      # build still works and the apps are unsigned.
+      SIGN_MAC: ${{ secrets.MAC_CERT_P12 != '' && secrets.APPLE_APP_PASSWORD != '' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -29,6 +33,27 @@ jobs:
         run: python -m pip install pyinstaller pillow
       - name: Test the script
         run: python kipro_monitor.py --selftest --gui
+
+      - name: Load the Mac signing certificate
+        if: runner.os == 'macOS' && env.SIGN_MAC == 'true'
+        env:
+          MAC_CERT_P12: ${{ secrets.MAC_CERT_P12 }}
+          MAC_CERT_PASSWORD: ${{ secrets.MAC_CERT_PASSWORD }}
+        run: |
+          KEYCHAIN="$RUNNER_TEMP/signing.keychain-db"
+          KEYCHAIN_PASS=$(openssl rand -hex 16)
+          echo "$MAC_CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN"
+          security import "$RUNNER_TEMP/cert.p12" -k "$KEYCHAIN" -P "$MAC_CERT_PASSWORD" -T /usr/bin/codesign
+          rm "$RUNNER_TEMP/cert.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN" > /dev/null
+          security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
+          IDENTITY=$(security find-identity -v -p codesigning "$KEYCHAIN" | sed -n 's/.*"\(Developer ID Application: .*\)".*/\1/p' | head -1)
+          test -n "$IDENTITY" || { echo "No Developer ID Application certificate found in the secret."; exit 1; }
+          echo "CODESIGN_IDENTITY=$IDENTITY" >> "$GITHUB_ENV"
+
       - name: Package
         run: pyinstaller --noconfirm kipro.spec
 
@@ -37,8 +62,34 @@ jobs:
         run: |
           export KIPRO_SELFTEST_LOG="$PWD/selftest.log"
           "dist/Ki Pro Monitor.app/Contents/MacOS/Ki Pro Monitor" --selftest --gui || { cat selftest.log; exit 1; }
-          codesign --verify --verbose "dist/Ki Pro Monitor.app" || true
           ditto -c -k --keepParent "dist/Ki Pro Monitor.app" "KiProMonitor-${{ matrix.name }}.zip"
+
+      - name: Have Apple check the Mac app, then zip it again
+        if: runner.os == 'macOS' && env.SIGN_MAC == 'true'
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: |
+          APP="dist/Ki Pro Monitor.app"
+          ZIP="KiProMonitor-${{ matrix.name }}.zip"
+          codesign --verify --deep --strict --verbose=2 "$APP"
+          xcrun notarytool submit "$ZIP" --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD" \
+            --wait --timeout 30m --output-format json > notary.json || true
+          STATUS=$(python3 -c "import json; print(json.load(open('notary.json')).get('status', ''))" 2>/dev/null || true)
+          echo "Apple's answer: ${STATUS:-none}"
+          if [ "$STATUS" != "Accepted" ]; then
+            ID=$(python3 -c "import json; print(json.load(open('notary.json')).get('id', ''))" 2>/dev/null || true)
+            [ -n "$ID" ] && xcrun notarytool log "$ID" --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD" || true
+            exit 1
+          fi
+          xcrun stapler staple "$APP"
+          spctl --assess --type execute --verbose=2 "$APP"
+          # the signed and stapled app must still start
+          export KIPRO_SELFTEST_LOG="$PWD/selftest.log"
+          "$APP/Contents/MacOS/Ki Pro Monitor" --selftest --gui || { cat selftest.log; exit 1; }
+          rm "$ZIP"
+          ditto -c -k --keepParent "$APP" "$ZIP"
 
       - name: Test the packaged Windows app, then zip it
         if: runner.os == 'Windows'
