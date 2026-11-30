@@ -229,7 +229,7 @@ BENIGN = {"", "0", "ok", "uninitialized", "off", "none", "no", "normal", "clear"
           "no alarm", "no alarms", "inactive", "disabled", "n/a", "no warning"}
 HOST_RE = re.compile(r"^[A-Za-z0-9.\-]+(:\d{1,5})?$")
 
-VERSION = "12"
+VERSION = "13"
 NOTREC_HOLD = 6.0       # with auto-arm on, a stopped deck alerts after this many seconds (lets a stop-all disarm first)
 PARTIAL_ROLL = 15.0     # auto-arm when most decks have been recording this long, so a deck that never started alerts
 TC_STUCK = 8.0          # recording but timecode frozen this long = alert
@@ -739,8 +739,7 @@ class Deck:
                 fmt_in = detected
             # The Ultra keeps several Encode Type settings: a main one, one per frame-rate class, and in
             # multi-channel mode one per channel. The main one is ignored in multi-channel mode (it can sit
-            # at its factory default, ProRes 444). Each is read alongside its frame-rate twin; if the two
-            # disagree, both are shown and the deck is left out of the codec comparison.
+            # at its factory default, ProRes 444).
             rate = re.search(r"(\d+(?:\.\d+)?)\s*$", fmt)
             twin = "High_FR" if rate and float(rate.group(1)) > 30 else "Low_FR"
             if txt("eParamID_EncodeChannels").lower().startswith("multi"):
@@ -754,8 +753,10 @@ class Deck:
             else:
                 pairs = [(txt("eParamID_EncodeType"), txt("eParamID_EncodeType_" + twin))]
                 ftype = txt("eParamID_FileFormat")
-            shown = [a if (not b or a == b) else (b if not a else "%s or %s" % (a, b)) for a, b in pairs]
-            codec_sure = all(a and (not b or a == b) for a, b in pairs)
+            # Confirmed on real decks: the main / per-channel setting is the one in use. The frame-rate
+            # twin can sit at its factory default, so it is only a fallback when the main one is blank.
+            shown = [a or b for a, b in pairs]
+            codec_sure = all(shown)
             enc = shown[0] if len(set(shown)) == 1 else ", ".join("Ch%d %s" % (n + 1, x) for n, x in enumerate(shown) if x)
             codec = ", ".join(x for x in (enc, ftype) if x)
 
