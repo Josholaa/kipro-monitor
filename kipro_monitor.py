@@ -220,13 +220,13 @@ BENIGN = {"", "0", "ok", "uninitialized", "off", "none", "no", "normal", "clear"
           "no alarm", "no alarms", "inactive", "disabled", "n/a", "no warning"}
 HOST_RE = re.compile(r"^[A-Za-z0-9.\-]+(:\d{1,5})?$")
 
-VERSION = "10"
+VERSION = "11"
 NOTREC_HOLD = 6.0       # with auto-arm on, a stopped deck alerts after this many seconds (lets a stop-all disarm first)
 PARTIAL_ROLL = 15.0     # auto-arm when most decks have been recording this long, so a deck that never started alerts
 TC_STUCK = 8.0          # recording but timecode frozen this long = alert
 
 DEFAULT_CONFIG = {"poll_seconds": 2, "media_warn_pct": 15, "media_warn_min": 20, "auto_arm": True,
-                  "armed": False, "look": "showpocket", "devices": []}
+                  "armed": False, "look": "showpocket", "show_minutes": 0, "devices": []}
 AUTO = {"suppress": False, "partial_since": None, "rolling": False}
 LOOKS = ("showpocket", "multiview", "rack", "table")
 SCAN_PORT = int(os.environ.get("KIPRO_SCAN_PORT", "80"))
@@ -279,6 +279,19 @@ def is_recording(values):
     return "record" in st and "paus" not in st
 
 
+def hm(secs):
+    m = int(max(0, secs) // 60)
+    return "%dh %02dm" % (m // 60, m % 60) if m >= 60 else "%d min" % m
+
+
+def norm_format(text):
+    """'1920x1080p 59.94' and '1080p59.94' both become '1080p59.94', so different models can be compared."""
+    found = re.findall(r"(\d{3,4})\s*(psf|p|i)\s*(\d+(?:\.\d+)?)?", text, re.I)
+    if not found:
+        return text.strip().lower()
+    return "+".join(sorted({"%s%s%s" % (h, sc.lower(), r) for h, sc, r in found}))
+
+
 def parse_json(text):
     try:
         return json.loads(text)
@@ -314,6 +327,8 @@ class Deck:
         self.tc_live = False        # timecode has been seen to move on this deck
         self.media_last = {}        # (drive, unit) -> last reading
         self.media_hist = {}        # (drive, unit) -> times the reading dropped during this recording
+        self.cmp = None             # what this deck records, for comparing with the other decks
+        self.mismatch = []          # warnings from that comparison
         self.snapshot = self.build_snapshot()
 
     # ---- reading the deck -------------------------------------------------
@@ -443,6 +458,19 @@ class Deck:
         elif v < last and rec:
             self.media_hist.setdefault(key, collections.deque(maxlen=30)).append((now, v))
 
+    def learn_rates(self):
+        """Remember how fast each drive filled, so space can be judged before the next record starts."""
+        sig = (self.cmp or {}).get("sig")
+        learned = {}
+        for (drive, unit), hist in self.media_hist.items():
+            span = hist[-1][0] - hist[0][0] if len(hist) >= 2 else 0
+            if span >= 60 and hist[0][1] > hist[-1][1] and (unit == "kb" or drive not in learned):
+                learned[drive] = {"unit": unit, "rate": (hist[0][1] - hist[-1][1]) / span, "sig": sig}
+        if learned and sig:
+            with config_lock:
+                self.cfg.setdefault("rates", {}).update(learned)
+                save_config()
+
     def track(self):
         """Remember what changed since the last look: record start/stop, timecode, drive space."""
         now = time.time()
@@ -453,6 +481,7 @@ class Deck:
         if rec and self.rec_since is None:
             self.rec_since, self.media_hist, self.tc_changed_at = now, {}, now
         if not rec and self.rec_since is not None:
+            self.learn_rates()
             self.rec_since, self.notrec_since = None, now
         tc = values.get(P_TTC, {}).get("value") or self.tc
         if tc != self.tc_last:
@@ -673,7 +702,7 @@ class Deck:
             return (v["text"] or v["value"]).strip() if v else ""
 
         not_a_format = ("", "unknown", "no input", "error", "config error", "record inhibited")
-        fmt, fmt_in, codec = txt("eParamID_RecordFormat"), "", ""
+        fmt, fmt_in = txt("eParamID_RecordFormat"), ""
         if fmt.lower() in not_a_format:
             fmt = ""
         if slots:                                   # Ki Pro GO: each channel has its own input
@@ -686,18 +715,58 @@ class Deck:
                 fmt = ", ".join("Ch%d %s" % c for c in chans)
             elif kinds and not fmt:
                 fmt = kinds.pop()
-            parts = [txt("eParamID_FileType")]
+            ftype, parts = txt("eParamID_FileType"), []
             for part in ("Encode_Profile", "Encode_BitDepth", "Chroma_Subsampling"):
                 seen = {txt("eParamID_Channel_%d_%s" % (n, part)) for n in on} - {""}
                 parts.append(seen.pop() if len(seen) == 1 else ("mixed" if seen else ""))
-            if parts[2] and parts[3] and "mixed" not in parts[2:]:
-                parts[2:] = [parts[2] + " " + parts[3]]
-            codec = ", ".join(x for x in parts if x)
+            if parts[1] and parts[2] and "mixed" not in parts[1:]:
+                parts[1:] = [parts[1] + " " + parts[2]]
+            enc = ", ".join(x for x in parts if x)
+            codec = ", ".join(x for x in (ftype, enc) if x)
         else:                                       # Ki Pro Ultra
             detected = txt(P_INPUT)
             if detected.lower() not in not_a_format and detected != fmt:
                 fmt_in = detected
-            codec = ", ".join(x for x in (txt("eParamID_EncodeType"), txt("eParamID_FileFormat")) if x)
+            enc, ftype = txt("eParamID_EncodeType"), txt("eParamID_FileFormat")
+            codec = ", ".join(x for x in (enc, ftype) if x)
+
+        model = "GO" if slots else "Ultra"
+        sig = "%s|%s|%s" % (model, norm_format(fmt) if fmt else "", codec)
+        self.cmp = None
+        if self.online and cfg.get("compare", True):
+            self.cmp = {"model": model, "sig": sig, "format": norm_format(fmt) if fmt else "", "codec": enc, "file": ftype}
+            alerts.extend(self.mismatch)
+
+        # will the free space last the planned record length?
+        fit, fit_ok = "", None
+        plan = float(CONFIG.get("show_minutes", 0) or 0) * 60
+        if plan and self.online:
+            if recording:
+                to_go = max(0.0, plan - (now - self.rec_since)) if self.rec_since else plan
+                if eta is None:
+                    fit = "Space for the plan is judged after a few minutes of recording"
+                elif eta >= to_go:
+                    fit, fit_ok = ("Enough space for the plan, %s to go" % hm(to_go)) if to_go else "Past the planned length", True
+                else:
+                    fit_ok = False
+                    alerts.append({"key": "fit", "level": "warn",
+                                   "msg": "Space runs out about %s before the planned end" % hm(to_go - eta)})
+            else:                                   # not rolling yet: use this deck's last measured fill rate
+                pre, assumed = None, False
+                for drive, r in (cfg.get("rates") or {}).items():
+                    free = self.media_last.get((drive, r.get("unit")))
+                    if r.get("rate") and r.get("sig") == sig and free:
+                        if pre is None or free / r["rate"] < pre:
+                            pre, assumed = free / r["rate"], r["unit"] == "pct"
+                tail = ", if the media is the same size as last time" if assumed else ""
+                if pre is None:
+                    fit = "Space for the plan is judged once this deck records"
+                elif pre >= plan:
+                    fit, fit_ok = "Space for about %s at the last measured rate%s" % (hm(pre), tail), True
+                else:
+                    fit_ok = False
+                    alerts.append({"key": "fit", "level": "warn",
+                                   "msg": "Space for about %s, the plan is %s%s" % (hm(pre), hm(plan), tail)})
 
         params = [{"id": p, "label": extras[p]["label"], "kind": extras[p]["kind"],
                    "value": show(p) if p in values else None,
@@ -716,6 +785,7 @@ class Deck:
             "tc_check": cfg.get("tc_check", True),
             "format": fmt if self.online else "", "format_in": fmt_in if self.online else "",
             "codec": codec if self.online else "",
+            "fit": fit, "fit_ok": fit_ok, "compare": cfg.get("compare", True),
         }
 
     def evaluate(self):
@@ -733,6 +803,10 @@ class Deck:
                 log(name, "ok", "Timecode moving again" if snap["recording"] else "Timecode alert cleared")
             elif k.startswith("eta-"):
                 log(name, "ok", "Cleared: time-left warning")
+            elif k.startswith("mis-"):
+                log(name, "ok", "Matches the other decks again")
+            elif k == "fit":
+                log(name, "ok", "Space is enough for the plan again")
             else:
                 log(name, "ok", "Cleared: " + k.replace("p:eParamID_", "").replace("_", " ").replace("media-", "media low "))
         if snap["online"] and self.prev_state and snap["state"] and snap["state"] != self.prev_state:
@@ -803,12 +877,67 @@ def auto_step():
         log("Monitor", "info", "Armed automatically: " + why)
 
 
+def compare_step():
+    """Warn on any deck whose format, codec or file type differs from the others."""
+    decks = [d for d in DECKS.values() if d.online is True and d.cmp]
+    out = {id(d): [] for d in DECKS.values()}
+
+    def check(group, field, label):
+        vals = [(d, d.cmp[field]) for d in group if d.cmp.get(field)]
+        counts = collections.Counter(v for _, v in vals).most_common()
+        if len(counts) < 2:
+            return
+        usual = counts[0][0] if counts[0][1] > counts[1][1] else None
+        for d, v in vals:
+            if v != usual:
+                msg = ("%s differs: %s here, %s on the other decks" % (label, v, usual) if usual
+                       else "Decks disagree on %s: %s here" % (label.lower(), v))
+                out[id(d)].append({"key": "mis-" + field, "level": "warn", "msg": msg})
+
+    check(decks, "format", "Format")                 # resolution and frame rate: across every deck
+    for model in ("Ultra", "GO"):                    # codec and file type: only like with like
+        same = [d for d in decks if d.cmp["model"] == model]
+        check(same, "codec", "Codec")
+        check(same, "file", "File type")
+    for d in DECKS.values():
+        d.mismatch = out[id(d)]
+
+
+def preflight():
+    """The pre-show checklist: everything wrong on each deck right now, plus things worth a look."""
+    now = time.time()
+    plan = float(CONFIG.get("show_minutes", 0) or 0)
+    out = []
+    for dcfg in CONFIG["devices"]:
+        d = DECKS.get(dcfg["id"])
+        if not d:
+            continue
+        sn, fails, notes = d.snapshot, [], []
+        if sn["online"] is not True:
+            fails.append(sn["alerts"][0]["msg"] if sn["alerts"] else "Not checked yet")
+        else:
+            fails += [a["msg"] for a in sn["alerts"] if a["key"] not in ("notrec", "tcstuck")]
+            if sn["recording"]:
+                notes.append("Already recording")
+            elif dcfg.get("tc_check", True) and now - d.tc_changed_at > 6:
+                notes.append("Timecode is not running. That is expected only with record-run timecode.")
+            if plan and sn["fit_ok"] is None and sn["fit"]:
+                notes.append(sn["fit"])
+            if sn["hidden"]:
+                notes.append("%d alarm%s hidden on this tile" % (sn["hidden"], "" if sn["hidden"] == 1 else "s"))
+            if not sn["compare"]:
+                notes.append("Not compared with the other decks")
+        out.append({"name": sn["name"], "fails": fails, "notes": notes})
+    return {"decks": out, "plan": hm(plan * 60) if plan else ""}
+
+
 def supervise():
     while True:
         time.sleep(1)
         try:
             with config_lock:
                 auto_step()
+            compare_step()
         except Exception:
             pass
 
@@ -940,10 +1069,13 @@ class Handler(BaseHTTPRequestHandler):
                 "auto_arm": bool(CONFIG.get("auto_arm", True)), "auto_held": AUTO["suppress"],
                 "media_warn_pct": CONFIG.get("media_warn_pct", 15),
                 "media_warn_min": CONFIG.get("media_warn_min", 20),
+                "show_minutes": int(CONFIG.get("show_minutes", 0) or 0),
                 "look": CONFIG.get("look") if CONFIG.get("look") in LOOKS else LOOKS[0],
                 "decks": [DECKS[i].snapshot for i in order if i in DECKS],
                 "log": list(LOG)[:80],
             })
+        elif path == "/api/preflight":
+            self.send(200, preflight())
         elif path == "/api/nets":
             self.send(200, {"prefixes": local_prefixes()})
         else:
@@ -980,6 +1112,21 @@ class Handler(BaseHTTPRequestHandler):
                     AUTO["suppress"] = bool(auto and rolling and not CONFIG["armed"])
                     log("Monitor", "info", "Armed by hand: alert on any deck that is not recording" if CONFIG["armed"]
                         else ("Disarmed by hand. Auto-arm resumes after all decks stop" if AUTO["suppress"] else "Disarmed"))
+                if "show_length" in body:
+                    raw = str(body["show_length"]).strip()
+                    try:
+                        if not raw:
+                            mins = 0
+                        elif ":" in raw:
+                            h, m = raw.split(":", 1)
+                            mins = int(h or 0) * 60 + int(m or 0)
+                        else:
+                            mins = int(round(float(raw) * 60))
+                        if not 0 <= mins <= 48 * 60:
+                            raise ValueError
+                    except ValueError:
+                        return self.send(400, {"error": "Planned record length should be hours:minutes, such as 3:00, or blank."})
+                    CONFIG["show_minutes"] = mins
                 if "media_warn_min" in body:
                     try:
                         CONFIG["media_warn_min"] = max(0, min(600, int(body["media_warn_min"])))
@@ -1000,6 +1147,8 @@ class Handler(BaseHTTPRequestHandler):
                     d["ignore"] = [str(p) for p in body["ignore"]][:100]
                 if "tc_check" in body:
                     d["tc_check"] = bool(body["tc_check"])
+                if "compare" in body:
+                    d["compare"] = bool(body["compare"])
                 deck = DECKS.get(d["id"])
                 if body.get("dismiss") and deck:
                     with deck.lock:
@@ -1195,6 +1344,7 @@ html[data-look=table]{--bg:#fff; --text:#111; --dim:#666; --box:#f3f3f3; --line:
   <div id="counts">Connecting…</div>
   <button id="arm" aria-pressed="false">Arm</button>
   <button id="snd" aria-pressed="false">Sound off</button>
+  <button id="pre" class="quiet">Pre-show check</button>
   <button id="edit" class="quiet">Decks</button>
 </header>
 <div id="link">Lost contact with the monitor computer. This screen is not live.</div>
@@ -1217,6 +1367,8 @@ html[data-look=table]{--bg:#fff; --text:#111; --dim:#666; --box:#f3f3f3; --line:
   <input id="warn" type="number" min="1" max="90" inputmode="numeric">
   <p style="margin-top:12px">Warn when a drive has this many minutes of recording left (0 turns this off):</p>
   <input id="warnmin" type="number" min="0" max="600" inputmode="numeric">
+  <p style="margin-top:12px">Planned record length, as hours:minutes such as 3:00. Each deck then says whether its drives will last. Leave blank to turn this off:</p>
+  <input id="plan" type="text" placeholder="3:00" style="width:100%;background:var(--field);color:var(--text);border:1px solid var(--line);border-radius:6px;padding:10px;font-family:var(--mono);font-size:16px">
   <label class="chk" style="margin-top:12px"><input type="checkbox" id="auto"><span>Arm automatically<small>Arms when the decks start recording and disarms when they all stop. A single deck that stops still alerts.</small></span></label>
   <p style="margin-top:12px">Look, for everyone viewing:</p>
   <select id="look"><option value="showpocket">Show Pocket</option><option value="multiview">Multiviewer</option><option value="rack">Rack</option><option value="table">Table</option></select>
@@ -1227,6 +1379,9 @@ html[data-look=table]{--bg:#fff; --text:#111; --dim:#666; --box:#f3f3f3; --line:
   <div class="row"><button class="quiet" id="rescan">Re-read deck parameters</button><button id="close">Close</button></div>
 </dialog>
 
+<dialog id="dlgPre"><h3>Pre-show check</h3><div id="preBody"></div>
+  <div class="row"><button class="quiet" id="preAgain">Check again</button><button id="preClose">Close</button></div>
+</dialog>
 <script>
 const $=id=>document.getElementById(id);
 const esc=s=>String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -1256,6 +1411,7 @@ function tile(d,fresh){
       ${fmt}
       ${m!=null?`<div class="media"><div class="bar ${mcls}"><i style="width:${Math.max(0,Math.min(100,m))}%"></i></div>${Math.round(m)}%</div>`:''}
       ${left?`<div class="note">${esc(left)}</div>`:''}
+      ${d.fit?`<div class="note">${esc(d.fit)}</div>`:''}
       ${why?`<div class="why">${why}</div>`:''}
       ${d.hidden?`<div class="note hid">${d.hidden} alarm${d.hidden===1?'':'s'} hidden</div>`:''}
     </div>
@@ -1304,7 +1460,7 @@ $('arm').onclick=async()=>{ if(!S) return;
   if(S.armed && !confirm('Disarm? Decks that stop recording will no longer alert.')) return;
   await post('/api/settings',{armed:!S.armed}).catch(e=>alert(e.message)); tick(); };
 
-$('edit').onclick=()=>{ $('txt').value=(S?S.decks:[]).map(d=>d.name+', '+d.host).join('\n'); $('warn').value=S?S.media_warn_pct:15; $('warnmin').value=S?S.media_warn_min:20; $('auto').checked=S?S.auto_arm:true; $('look').value=S?S.look:'showpocket'; $('found').textContent=''; $('err').textContent=''; $('dlgDecks').showModal(); };
+$('edit').onclick=()=>{ $('txt').value=(S?S.decks:[]).map(d=>d.name+', '+d.host).join('\n'); $('warn').value=S?S.media_warn_pct:15; $('warnmin').value=S?S.media_warn_min:20; $('plan').value=(S&&S.show_minutes)?Math.floor(S.show_minutes/60)+':'+String(S.show_minutes%60).padStart(2,'0'):''; $('auto').checked=S?S.auto_arm:true; $('look').value=S?S.look:'showpocket'; $('found').textContent=''; $('err').textContent=''; $('dlgDecks').showModal(); };
 $('cancel').onclick=()=>$('dlgDecks').close();
 $('look').onchange=()=>{document.documentElement.dataset.look=$('look').value;};   // preview before saving
 $('dlgDecks').addEventListener('close',()=>{if(S)document.documentElement.dataset.look=S.look;});
@@ -1326,9 +1482,24 @@ function showFound(list,pre){
   $('addf').onclick=()=>{ const lines=[...document.querySelectorAll('.fnd')].filter(c=>c.checked&&!c.disabled).map(c=>{const f=list[+c.dataset.i]; return (f.name||(f.model+' .'+last(f.host)))+', '+f.host;});
     const t=$('txt'); t.value=(t.value.trim()?t.value.trim()+'\n':'')+lines.join('\n'); box.textContent=lines.length+' added to the list. Rename them if you like, then press Save.'; };
 }
+async function preCheck(){
+  const box=$('preBody'); box.innerHTML='<p>Checking…</p>';
+  let r; try{ r=await (await fetch('/api/preflight',{cache:'no-store'})).json(); }catch(e){ box.innerHTML='<p class="err">Could not reach the monitor computer.</p>'; return; }
+  const bad=r.decks.filter(d=>d.fails.length), good=r.decks.filter(d=>!d.fails.length), n=r.decks.length;
+  let h=n?`<p style="color:var(--text);font-size:1.1rem;font-weight:700">${good.length===n?`All ${n} decks are ready`:`${good.length} of ${n} decks are ready`}</p>`:'<p>No decks yet. Add them under Decks.</p>';
+  for(const d of bad) h+=`<h2>${esc(d.name)}</h2><div class="why" style="color:var(--red-text)">${d.fails.map(esc).join('<br>')}</div>${d.notes.length?`<div class="note">${d.notes.map(esc).join('<br>')}</div>`:''}`;
+  const noted=good.filter(d=>d.notes.length);
+  if(noted.length){ h+='<h2>Ready, with something to look at</h2>'; for(const d of noted) h+=`<div class="note" style="margin-bottom:6px"><b style="color:var(--text)">${esc(d.name)}</b><br>${d.notes.map(esc).join('<br>')}</div>`; }
+  const clean=good.filter(d=>!d.notes.length);
+  if(clean.length&&(bad.length||noted.length)) h+=`<h2>Ready</h2><div class="note">${clean.map(d=>esc(d.name)).join(', ')}</div>`;
+  if(n) h+=`<p style="margin-top:14px">Checked on each deck: it answers, media is in and formatted, video is present, format and codec match the other decks, timecode is running, and ${r.plan?`space for a ${esc(r.plan)} record`:'media is above the low warning. No planned record length is set, so space for the show was not checked. Set one under Decks'}.</p>`;
+  box.innerHTML=h;
+}
+$('pre').onclick=()=>{ $('dlgPre').showModal(); preCheck(); };
+$('preAgain').onclick=preCheck; $('preClose').onclick=()=>$('dlgPre').close();
 $('find').onclick=findDecks;
 $('find0').onclick=()=>{ $('edit').onclick(); findDecks(); };
-$('save').onclick=async()=>{ try{ await post('/api/devices',{text:$('txt').value}); await post('/api/settings',{media_warn_pct:$('warn').value,media_warn_min:$('warnmin').value,auto_arm:$('auto').checked,look:$('look').value}); $('dlgDecks').close(); tick(); }catch(e){ $('err').textContent=e.message; } };
+$('save').onclick=async()=>{ try{ await post('/api/devices',{text:$('txt').value}); await post('/api/settings',{media_warn_pct:$('warn').value,media_warn_min:$('warnmin').value,show_length:$('plan').value,auto_arm:$('auto').checked,look:$('look').value}); $('dlgDecks').close(); tick(); }catch(e){ $('err').textContent=e.message; } };
 
 $('wall').onclick=e=>{const b=e.target.closest('.deck'); if(!b) return; openId=b.dataset.id; fillDeck(true); $('dlgDeck').showModal();};
 $('close').onclick=()=>$('dlgDeck').close(); $('dlgDeck').addEventListener('close',()=>openId=null);
@@ -1340,6 +1511,7 @@ function fillDeck(force){
   let h=`<p>${esc(d.online===false?'Offline':(d.state||'Checking…'))}${d.sysname?'. The deck calls itself “'+esc(d.sysname)+'”.':''}</p>`;
   h+=`<label class="chk"><input type="checkbox" id="exp" ${d.expect?'checked':''}><span>Alert if this deck is not recording while armed<small>Turn off for a spare or a playback deck.</small></span></label>`;
   h+=`<label class="chk"><input type="checkbox" id="tcc" ${d.tc_check?'checked':''}><span>Alert if timecode stops while this deck is recording<small>Turn off if this deck's timecode source does not run during a record.</small></span></label>`;
+  h+=`<label class="chk"><input type="checkbox" id="cmpc" ${d.compare?'checked':''}><span>Compare this deck's format and codec with the other decks<small>Turn off for a deck that is meant to record something different.</small></span></label>`;
   if(d.can_hide||d.hidden){ h+='<h2>Alarms left over from earlier</h2><p>Hiding takes the alarms showing now off this tile. Each one comes back by itself if the deck clears it and raises it again.</p><div class="row" style="justify-content:flex-start;margin:0 0 6px">';
     if(d.can_hide) h+=`<button id="hide">Hide ${d.can_hide} current alarm${d.can_hide===1?'':'s'}</button>`;
     if(d.hidden) h+=`<button id="unhide" class="quiet">Show ${d.hidden} hidden</button>`;
@@ -1350,6 +1522,7 @@ function fillDeck(force){
   } else h+=`<p>${esc(d.scan_note|| (d.scanned?'This deck lists no extra alarm or media readouts.':'Deck parameters have not been read yet.'))}</p>`;
   $('dBody').innerHTML=h;
   $('exp').onchange=e=>post('/api/deck',{id:d.id,expect:e.target.checked}).catch(x=>alert(x.message));
+  $('cmpc').onchange=e=>post('/api/deck',{id:d.id,compare:e.target.checked}).catch(x=>alert(x.message));
   $('tcc').onchange=e=>post('/api/deck',{id:d.id,tc_check:e.target.checked}).catch(x=>alert(x.message));
   if($('hide')) $('hide').onclick=()=>post('/api/deck',{id:d.id,dismiss:true}).then(()=>{tick().then(()=>fillDeck(true));}).catch(x=>alert(x.message));
   if($('unhide')) $('unhide').onclick=()=>post('/api/deck',{id:d.id,undismiss:true}).then(()=>{tick().then(()=>fillDeck(true));}).catch(x=>alert(x.message));
