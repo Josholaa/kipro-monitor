@@ -51,8 +51,12 @@ monitor makes to a deck are reads: `GET /config?action=get&paramid=…`, `GET /d
 - Two looks, chosen by `data-look` on `<html>`: Rack (the default, designed with the owner on 1 Dec 2026)
   and Table. The page must work on a phone and with no internet.
 - Rack look: a tally bar across the top of each tile is red only while recording, the timecode sits in an
-  amber window, the name is board tape, and five lamps (`lamps_for`: video, media, power, timecode, other)
-  show which kind of thing is wrong. A real problem also turns the whole faceplate red.
+  amber window, the name is board tape, and lamps (`lamps_for`: video, audio, media, power, timecode, other)
+  show each part of the deck. Green means there is a reading that says that part is fine, amber or red means
+  an alert belongs to it, dark means the monitor cannot tell. A real problem also turns the whole faceplate red.
+  The audio lamp only knows about audio settings: no Ki Pro model seen so far reports audio level or presence.
+- The IP on a tile opens the deck's own web page in a new tab. That page can control the deck. The monitor
+  itself still only reads.
   The owner rejected flat, stock-looking tiles: keep it looking like real gear and a little handmade (torn
   marker tape per deck from `tape()`, seven segment timecode from `segs()`, round LED lamps, screws, a
   printed paper log, pop ups as panels).
@@ -101,6 +105,13 @@ Read from a 14 deck show on 30 Nov 2026 (Ultra Plus, Ultra 12G, GO), from the sa
   zero capacity. The owner confirmed ports 3 and 4 were unused that night. So a port error only alerts when
   an enabled channel's `eParamID_Channel_N_Main_Record_Destination` or `…_Backup_Record_Destination`
   ("USB Port 3", "None") points at that port.
+- **Ultra, empty slot:** `eParamID_SelectedSlot` reads "No Media" and `eParamID_CurrentMediaAvailable` keeps
+  its last percentage. The tile hides the space bar then.
+- **Timecode source:** `eParamID_TimecodeIn` is "LTC" on the Ultras and, on the GO, one of "Timecode Value",
+  "LTC on Analog In", "Time of Day", "Channel 1" to "Channel 4". No model has a timecode alarm. The TC lamp
+  goes amber, with a note, when the source is not a preset and the timecode is not moving. **Not confirmed:**
+  what a deck reports when its LTC feed dies (it may keep counting by itself). The owner was asked to pull
+  LTC from an idle deck for 30 seconds with readings being saved. Until then this must not be a warning.
 - **Near Under Volt alarm:** does not latch. On that show it raised and cleared itself within 3 to 9 seconds,
   14 times in 13 hours (12 on the Ultra 12G, 2 on one Ultra Plus), always while idle. `eParamID_MainVoltage`
   read "0.0" on every Ultra, so the real voltage can not be read this way.

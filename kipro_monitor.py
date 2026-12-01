@@ -134,6 +134,7 @@ for _id, _label, _lvl in (          # names taken from a real Ultra's and a real
     ("Genlock_Missing", "Genlock missing", "warn"),
     ("Genlock_Mismatch", "Genlock mismatch", "warn"),
     ("AV_Mismatch", "A/V mismatch", "warn"),
+    ("2_Channel_Format", "Audio input and audio channels conflict", "warn"),     # wording from a real Ultra
     ("Output_Error", "Output error", "warn"),
     ("Near_Under_Volt", "Near under voltage", "warn"),
     ("Near_Over_Volt", "Near over voltage", "warn"),
@@ -151,16 +152,18 @@ SAME_AS = {"p:eParamID_No_Media_Installed_Alarm": "p:eParamID_SelectedSlot",
 INFO = {}
 
 
-LAMPS = ("video", "media", "power", "tc", "alarm")
-LAMP_RES = (("media", re.compile(r"^(media-|eta-|fit$|nousb$|sloterr-)|^p:.*(Media|Storage|Slot|Rollover|USB)")),
+LAMPS = ("video", "audio", "media", "power", "tc", "alarm")
+LAMP_RES = (("audio", re.compile(r"^p:.*(Audio|2_Channel)")),
+            ("media", re.compile(r"^(media-|eta-|fit$|nousb$|sloterr-)|^p:.*(Media|Storage|Slot|Rollover|USB)")),
             ("power", re.compile(r"^p:.*(Volt|PS_\d|Fan|Temp|Power)")),
             ("tc", re.compile(r"^tcstuck$|^p:.*Timecode")),
             ("video", re.compile(r"^mis-|^p:.*(Input|Video|Format|Genlock|AV_Mismatch|Dropped|Frame|Output)")))
 
 
-def lamps_for(alerts):
-    """Which of a tile's lamps are lit, and how badly. Anything that fits no lamp lights the last one."""
-    out = dict.fromkeys(LAMPS, "")
+def lamps_for(alerts, good=None):
+    """Each tile lamp: "crit" or "warn" when an alert belongs to it, "ok" when there is a reading that says that
+    part is fine, and "" (dark) when the monitor cannot tell. Anything that fits no lamp lights the last one."""
+    out = {name: ("ok" if (good or {}).get(name) else "") for name in LAMPS}
     for a in alerts:
         lamp = next((name for name, rx in LAMP_RES if rx.search(a["key"])), "alarm")
         if out[lamp] != "crit":
@@ -269,7 +272,8 @@ def known_extras():
                        ("eParamID_EncodeType_High_FR", "Encode Type, high frame rates"),
                        ("eParamID_EncodeType_Low_FR", "Encode Type, low frame rates"),
                        ("eParamID_FileFormat", "File format"), ("eParamID_FileFormat_Multi", "File format, multi-channel"),
-                       ("eParamID_FileType", "File type")):
+                       ("eParamID_FileType", "File type"),
+                       ("eParamID_TimecodeIn", "Timecode source")):       # "LTC", "Timecode Value" and so on, from real decks
         out[pid] = {"label": label, "kind": "cfg"}
     for n in range(1, 6):
         out["eParamID_Media_Slot_%d_Remaining_Percent" % n] = {"label": "USB %d percent free" % n, "kind": "media", "n": n}
@@ -281,7 +285,7 @@ BENIGN = {"", "0", "ok", "uninitialized", "off", "none", "no", "normal", "clear"
           "no alarm", "no alarms", "inactive", "disabled", "n/a", "no warning"}
 HOST_RE = re.compile(r"^[A-Za-z0-9.\-]+(:\d{1,5})?$")
 
-VERSION = "17"
+VERSION = "18"
 NOTREC_HOLD = 6.0       # with auto-arm on, a stopped deck alerts after this many seconds (lets a stop-all disarm first)
 PARTIAL_ROLL = 15.0     # auto-arm when most decks have been recording this long, so a deck that never started alerts
 TC_STUCK = 8.0          # recording but timecode frozen this long = alert
@@ -706,6 +710,7 @@ class Deck:
         self.tc_last = ""
         self.tc_changed_at = 0.0
         self.tc_live = False        # timecode has been seen to move on this deck
+        self.tc_first = 0.0         # when a timecode was first read from this deck
         self.media_last = {}        # (drive, unit) -> last reading
         self.media_hist = {}        # (drive, unit) -> times the reading dropped during this recording
         self.cmp = None             # what this deck records, for comparing with the other decks
@@ -865,6 +870,8 @@ class Deck:
         if tc != self.tc_last:
             if self.tc_last:
                 self.tc_live = True
+            elif tc:
+                self.tc_first = now
             self.tc_last, self.tc_changed_at = tc, now
 
         def num(pid):
@@ -1001,6 +1008,11 @@ class Deck:
                 media_alerts.append({"key": "nousb", "level": "crit", "msg": "No USB media mounted"})
         else:                   # Ki Pro Ultra: one reading for the active slot
             media = pct(values[P_MEDIA]) if P_MEDIA in values else None
+            # With no media in the selected slot a real Ultra keeps reporting the last percentage it had
+            # (seen in a saved show file and reported by the owner on site). So there is no bar to show.
+            slot_now = values.get("eParamID_SelectedSlot") or {}
+            if (slot_now.get("text") or "").strip().lower() == "no media":
+                media = None
             low_alert("slot", "Media", media)
 
         # time left on each drive, from how fast it has been filling during this recording
@@ -1175,7 +1187,9 @@ class Deck:
         self.cmp = None
         if self.online and cfg.get("compare", True):
             self.cmp = {"model": model, "sig": sig, "format": norm_format(fmt) if fmt else "",
-                        "codec": enc if codec_sure else "", "file": ftype, "ach": ach, "ain": ain,
+                        "codec": enc if codec_sure else "", "file": ftype,
+                        # audio can be left out of the comparison on its own, for decks meant to differ
+                        "ach": ach if cfg.get("compare_audio", True) else "", "ain": ain if cfg.get("compare_audio", True) else "",
                         "mode": "" if slots else txt("eParamID_EncodeChannels")}
             alerts.extend(self.mismatch)
         audio_note = "; ".join(self.audio_notes) if self.cmp else ""
@@ -1233,6 +1247,25 @@ class Deck:
                   if extras[p]["kind"] not in ("cfg", "audio") and p in values]
         level = "crit" if any(a["level"] == "crit" for a in alerts) else ("warn" if alerts else "ok")
         alerts = [dict(a, short=short_alert(a)) for a in alerts]
+        # Green means the monitor has a reading that says so: a format is detected, audio settings were read,
+        # media has space, the deck answers with no power alarm, timecode is moving. No reading, no light.
+        # Timecode: the deck says where its timecode comes from. A preset ("Timecode Value") only runs while
+        # recording, so standing still when idle is right. Any other source should be moving all the time.
+        t_now = time.time()
+        tc_src = txt("eParamID_TimecodeIn")
+        tc_moving = t_now - self.tc_changed_at < 6
+        tc_preset = tc_src.lower().startswith(("timecode value", "tc value"))
+        tc_fine = tc_moving or (tc_preset and not recording)
+        lamps = lamps_for(alerts, {"video": bool(fmt), "audio": bool(audio_line), "media": media is not None, "power": True,
+                                   "tc": tc_fine} if self.online else None)
+        tc_note = ""
+        if (self.online and tc_src and not tc_preset and not tc_moving and not lamps["tc"]
+                and self.tc_first and t_now - self.tc_first > 8):
+            # Not proven on a real deck: nobody has yet seen what a Ki Pro reports when its timecode feed
+            # dies. So this is an amber lamp and a note, and never counts as a warning.
+            lamps["tc"], tc_note = "warn", "No timecode, source %s" % tc_src
+        if self.online and self.cmp and self.audio_odd and lamps["audio"] == "ok":
+            lamps["audio"] = "warn"             # differs from most decks: amber on the lamp, but not a warning
         return {
             "id": cfg["id"], "name": cfg["name"], "host": cfg["host"], "expect": cfg.get("expect", True),
             "online": self.online, "state": state if self.online else "", "recording": bool(recording and self.online),
@@ -1246,10 +1279,10 @@ class Deck:
             "format": fmt if self.online else "", "format_in": fmt_in if self.online else "",
             "codec": codec if self.online else "",
             "audio_line": audio_line if self.online else "",
-            "audio_note": audio_note,
+            "audio_note": audio_note, "tc_note": tc_note,
             "spec": spec if self.online else [],
-            "lamps": lamps_for(alerts),
-            "fit": fit, "fit_ok": fit_ok, "compare": cfg.get("compare", True),
+            "lamps": lamps,
+            "fit": fit, "fit_ok": fit_ok, "compare": cfg.get("compare", True), "compare_audio": cfg.get("compare_audio", True),
             "sources": [{"id": q, "label": extras[q]["label"], "value": txt(q)} for q in extras
                         if extras[q]["kind"] == "cfg" and q in values] if self.online else [],
             "audio": [{"id": q, "label": extras[q]["label"], "value": txt(q)} for q in extras
@@ -1411,6 +1444,8 @@ def preflight():
                 notes.append(sn["fit"])
             if sn["hidden"]:
                 notes.append("%d alarm%s hidden on this tile" % (sn["hidden"], "" if sn["hidden"] == 1 else "s"))
+            if sn.get("tc_note"):
+                notes.append(sn["tc_note"])
             if not sn["compare"]:
                 notes.append("Not compared with the other decks")
             if sn.get("audio_note"):
@@ -1685,6 +1720,8 @@ class Handler(BaseHTTPRequestHandler):
                     d["tc_check"] = bool(body["tc_check"])
                 if "compare" in body:
                     d["compare"] = bool(body["compare"])
+                if "compare_audio" in body:
+                    d["compare_audio"] = bool(body["compare_audio"])
                 new_name = " ".join(str(body.get("name", "")).split())[:60]
                 if new_name and new_name != d["name"]:
                     log(new_name, "info", "Renamed from %s" % d["name"])
@@ -1749,7 +1786,7 @@ button.quiet{background:none}
 input[type=checkbox]{accent-color:var(--text)}
 header{position:sticky;top:0;z-index:5;background:var(--bg);border-bottom:1px solid var(--line);padding:12px;display:flex;flex-wrap:wrap;gap:8px;align-items:center}
 #counts{flex:1 1 180px;font-size:1.2rem;font-weight:700;letter-spacing:-.02em;min-width:0}
-#mlamp{display:none}
+#mlamp,.ear{display:none}
 #counts small{display:block;color:var(--dim);font-weight:400;font-size:.875rem;letter-spacing:0}
 #banner{display:none;margin:12px 12px 0;padding:12px 14px;border-radius:6px;background:var(--red);color:#fff;font-weight:700;font-size:1.05rem;align-items:center;gap:12px;justify-content:space-between}
 #banner.show{display:flex}
@@ -1881,8 +1918,31 @@ html[data-look=rack]{color-scheme:dark;
 [data-look=rack] #log .ok b{color:#1c6a30}
 [data-look=rack] section p{margin:14px 0 0 !important}
 /* the master panel across the top */
-[data-look=rack] header{background:linear-gradient(#3a3d41,#2a2c2f);border-bottom:2px solid #000;box-shadow:inset 0 1px 0 rgba(255,255,255,.08);padding:10px 12px;gap:10px}
-[data-look=rack] #mlamp{display:block;flex:none;width:22px;height:22px;border-radius:50%;border:2px solid #000;background:#2a2c2f}
+/* It is one rack unit: black ears with two rack screws each, and a dark face between them */
+[data-look=rack] header{background:repeating-linear-gradient(0deg,rgba(255,255,255,.02) 0 1px,transparent 1px 3px),linear-gradient(#34373a,#232527);border-bottom:2px solid #000;
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.1);padding:12px 52px;gap:12px;min-height:76px}
+[data-look=rack] .ear{display:flex;flex-direction:column;justify-content:space-between;align-items:center;position:absolute;top:0;bottom:0;left:0;width:40px;padding:8px 0;
+  background:linear-gradient(90deg,#1c1d1f,#0e0f10);border-right:1px solid #000;box-shadow:inset 0 1px 0 rgba(255,255,255,.1),inset -1px 0 0 rgba(255,255,255,.05)}
+[data-look=rack] .ear.r{left:auto;right:0;border-right:0;border-left:1px solid #000;background:linear-gradient(270deg,#1c1d1f,#0e0f10);box-shadow:inset 0 1px 0 rgba(255,255,255,.1),inset 1px 0 0 rgba(255,255,255,.05)}
+/* rack screws as on a road case: a black ear with two round truss-head screws, each with a clear cross cut in it */
+[data-look=rack] .ear b{position:relative;width:23px;height:23px;border-radius:50%;background:radial-gradient(circle at 40% 32%,#e3e5e7,#b3b6ba 50%,#85888c 100%);
+  box-shadow:inset 0 0 0 1px rgba(255,255,255,.3),inset 0 -2px 3px rgba(0,0,0,.28),0 1px 3px rgba(0,0,0,.95),0 0 0 1.5px #000;transform:rotate(18deg)}
+[data-look=rack] .ear b::before,[data-look=rack] .ear b::after{content:"";position:absolute;left:50%;top:50%;width:13px;height:3.4px;margin:-1.7px 0 0 -6.5px;border-radius:1.7px;
+  background:#1a1b1d;box-shadow:inset 0 1px 1.5px #000,0 .6px 0 rgba(255,255,255,.55)}
+[data-look=rack] .ear b::after{transform:rotate(90deg)}
+[data-look=rack] .ear b:last-child{transform:rotate(-31deg)}
+[data-look=rack] .ear.r b{transform:rotate(52deg)}
+[data-look=rack] .ear.r b:last-child{transform:rotate(-8deg)}
+/* the switches are dark keycaps with a real edge to them. Arm and Sound carry a small lamp that lights when on */
+[data-look=rack] header button{min-height:42px;padding:6px 13px;border:1px solid #000;border-radius:3px;color:#d9d7d0;font-family:var(--cond);font-weight:700;font-size:.78rem;letter-spacing:.1em;
+  background:linear-gradient(#4b4e52,#35383b 55%,#2b2d30);box-shadow:inset 0 1px 0 rgba(255,255,255,.2),inset 0 -3px 0 rgba(0,0,0,.35),0 2px 0 #0b0b0c,0 3px 5px rgba(0,0,0,.45)}
+[data-look=rack] header button:active{transform:translateY(1px);box-shadow:inset 0 1px 0 rgba(255,255,255,.2),inset 0 -1px 0 rgba(0,0,0,.35),0 1px 0 #0b0b0c}
+[data-look=rack] header :is(#arm,#snd)::before{content:"";display:inline-block;width:7px;height:7px;margin-right:8px;border-radius:50%;vertical-align:1px;background:#17130f;box-shadow:0 0 0 1.5px #0a0a0a,0 1px 0 2px rgba(255,255,255,.08)}
+[data-look=rack] header #arm[aria-pressed=true]{color:#fff;background:linear-gradient(#e2412c,#b92815 55%,#971e0f)}
+[data-look=rack] header #arm[aria-pressed=true]::before{background:#ffd9d2;box-shadow:0 0 0 1.5px #0a0a0a,0 0 8px 2px #ffb4a8}
+[data-look=rack] header #snd[aria-pressed=true]::before{background:radial-gradient(circle at 35% 30%,#fff3c4,#ffb000 60%);box-shadow:0 0 0 1.5px #0a0a0a,0 0 8px 1px var(--amber)}
+@media (max-width:560px){[data-look=rack] header{padding:10px 34px} [data-look=rack] .ear{width:26px} [data-look=rack] .ear b{width:17px;height:17px} [data-look=rack] .ear b::before,[data-look=rack] .ear b::after{width:9px;height:2.6px;margin:-1.3px 0 0 -4.5px}}
+[data-look=rack] #mlamp{display:block;flex:none;width:24px;height:24px;border-radius:50%;border:3px solid #0a0a0b;background:#2a2c2f;outline:2px solid #6c6f73;outline-offset:0}
 [data-look=rack][data-master=ok] #mlamp{background:var(--green);box-shadow:0 0 10px var(--green)}
 [data-look=rack][data-master=warn] #mlamp{background:var(--amber);box-shadow:0 0 10px var(--amber)}
 [data-look=rack][data-master=crit] #mlamp{background:var(--red);box-shadow:0 0 12px var(--red);animation:lamp 1s steps(2,jump-none) infinite}
@@ -1891,7 +1951,7 @@ html[data-look=rack]{color-scheme:dark;
 [data-look=rack] #counts small{font-family:var(--sans);text-transform:none;letter-spacing:0;font-size:.8rem;color:var(--dim)}
 /* a faceplate: brushed metal, a strip across the top held by two screws */
 [data-look=rack] #wall{grid-template-columns:repeat(auto-fill,minmax(168px,1fr));gap:9px}
-[data-look=rack] .deck{border:1px solid #0c0d0e;border-radius:2px;font-family:var(--sans);text-transform:none;letter-spacing:0;font-size:1rem;overflow:visible;
+[data-look=rack] .deck{border:1px solid #0c0d0e;border-radius:2px;font-family:var(--sans);text-transform:none;letter-spacing:0;font-size:1rem;overflow:hidden;
   background:repeating-linear-gradient(0deg,rgba(255,255,255,.022) 0 1px,transparent 1px 3px),linear-gradient(#3d4044,#2b2d30);
   box-shadow:inset 0 1px 0 rgba(255,255,255,.13),inset 0 -1px 0 rgba(0,0,0,.5),0 2px 0 #0a0a0b}
 [data-look=rack] .deck .body{padding:8px 9px 5px;gap:4px}
@@ -1924,18 +1984,21 @@ html[data-look=rack]{color-scheme:dark;
 [data-look=rack] .clip{order:4}
 [data-look=rack] .media{order:5;font-size:.78rem}
 [data-look=rack] .note{order:6;font-size:.74rem;color:#8f8c84}
+.note.amb{color:var(--amber-text)}
+[data-look=rack] .note.amb{order:2;font-family:var(--cond);font-size:.84rem;font-weight:700;letter-spacing:.07em;text-transform:uppercase;color:var(--amber)}
 [data-look=rack] .bar{height:8px;border-radius:1px;background:#0b0b0a;border:1px solid #000}
 [data-look=rack] .bar i{background-image:repeating-linear-gradient(90deg,transparent 0 6px,#0b0b0a 6px 8px)}
 /* alarm lamps: round LEDs in a bezel, with the label printed on the metal underneath */
-[data-look=rack] .lamps{order:9;display:flex;gap:9px;margin-top:auto;padding:6px 1px 0}
+[data-look=rack] .lamps{order:9;display:flex;gap:6px;margin-top:auto;padding:6px 1px 0}
 [data-look=rack] .lamps span{display:flex;flex-direction:column;align-items:center;gap:2px;font-family:var(--cond);font-size:.62rem;font-weight:600;letter-spacing:.1em;color:#8b8d90}
 [data-look=rack] .lamps i{width:8px;height:8px;border-radius:50%;background:radial-gradient(circle at 35% 30%,#4a4034,#1c1814);box-shadow:0 0 0 1.5px #0a0a0a,0 1px 0 2px rgba(255,255,255,.08)}
 [data-look=rack] .lamps .warn{color:var(--amber)} [data-look=rack] .lamps .crit{color:#fff}
+[data-look=rack] .lamps .ok i{background:radial-gradient(circle at 35% 30%,#d6ffd9,#35c653 55%,#157a2b);box-shadow:0 0 0 1.5px #0a0a0a,0 0 5px rgba(60,220,90,.55)}
 [data-look=rack] .lamps .warn i{background:radial-gradient(circle at 35% 30%,#fff3c4,#ffb000 55%,#a86a00);box-shadow:0 0 0 1.5px #0a0a0a,0 0 8px 1px var(--amber)}
 [data-look=rack] .lamps .crit i{background:radial-gradient(circle at 35% 30%,#ffd9d2,#ff3a22 55%,#8f1608);box-shadow:0 0 0 1.5px #0a0a0a,0 0 9px 2px #ff3a22}
 /* the name: a torn strip of white board tape, written on in marker, stuck on a little crooked */
-[data-look=rack] .deck .umd{background:none;border:0;padding:5px 7px 8px;align-items:flex-end;gap:6px;color:inherit}
-[data-look=rack] .deck .umd span:first-child{font-family:"Marker Felt","Segoe Print","Bradley Hand","Comic Sans MS",casual,cursive;font-weight:700;font-size:1.04rem;line-height:1.16;text-transform:none;color:#17161a;
+[data-look=rack] .deck .umd{background:none;border:0;padding:5px 7px 6px;align-items:flex-end;gap:3px 6px;color:inherit;flex-wrap:wrap}
+[data-look=rack] .deck .umd span:first-child{font-family:"Marker Felt","Segoe Print","Bradley Hand","Comic Sans MS",casual,cursive;font-weight:700;font-size:calc(1.04rem*var(--fs,1));line-height:1.16;text-transform:none;color:#17161a;flex:0 1 auto;min-width:0;
   background:repeating-linear-gradient(90deg,rgba(0,0,0,.03) 0 1px,transparent 1px 4px),linear-gradient(175deg,var(--tape,#f6f2e6),#e6e1d2);padding:4px var(--pad,13px) 5px 11px;max-width:100%;overflow-wrap:normal;
   margin-bottom:var(--lift,0);transform:rotate(var(--tilt,0deg));transform-origin:left center;filter:drop-shadow(0 1px 1px rgba(0,0,0,.55));clip-path:var(--tear)}
 [data-look=rack] .deck .umd span:first-child{cursor:text}
@@ -1943,7 +2006,9 @@ html[data-look=rack]{color-scheme:dark;
   border:0;border-radius:1px;padding:4px 10px;outline:2px solid var(--amber);outline-offset:1px;box-shadow:0 2px 6px rgba(0,0,0,.6)}
 [data-look=rack] .umd b{display:inline-block;white-space:nowrap;font-weight:inherit}
 [data-look=rack] .umd i{display:inline-block;font-style:normal;margin-right:var(--k);opacity:var(--o);transform:translateY(var(--y)) rotate(var(--r)) scale(var(--z))}
-[data-look=rack] .deck .umd span:last-child{font-family:var(--mono);font-size:.62rem;color:#77797c;font-weight:400;padding-bottom:2px}
+[data-look=rack] .deck .umd span:last-child{font-family:var(--mono);font-size:.62rem;color:#77797c;font-weight:400;padding-bottom:2px;flex:none;margin-left:auto}
+.deck .umd span:last-child{cursor:pointer}
+.deck .umd span:last-child:hover{text-decoration:underline;color:var(--text)}
 [data-look=rack] .deck.warn{border-color:var(--amber);box-shadow:inset 0 0 0 1px var(--amber),0 2px 0 #0a0a0b}
 [data-look=rack] .deck.crit{border-color:var(--red);box-shadow:inset 0 0 0 1px var(--red),0 2px 0 #0a0a0b;
   background:repeating-linear-gradient(0deg,rgba(255,255,255,.022) 0 1px,transparent 1px 3px),linear-gradient(#5a2520,#431b17)}
@@ -1989,6 +2054,7 @@ html[data-look=table]{--bg:#fff; --text:#111; --dim:#666; --box:#f3f3f3; --line:
 }
 </style></head><body>
 <header>
+  <i class="ear" aria-hidden="true"><b></b><b></b></i><i class="ear r" aria-hidden="true"><b></b><b></b></i>
   <span id="mlamp" aria-hidden="true"></span>
   <div id="counts">Connecting…</div>
   <button id="arm" aria-pressed="false">Arm</button>
@@ -2089,12 +2155,12 @@ function tape(name,seed){
   pts.push(`${(r()*3).toFixed(1)}% ${(100-r()*6).toFixed(1)}%`);
   for(y=88-r()*10;y>8;y-=11+r()*14) pts.push(`${(r()*4.5).toFixed(1)}% ${y.toFixed(0)}%`);
   const shade=['#f7f3e8','#f1efe8','#f4ecd6','#efeadf'][Math.floor(r()*4)];
-  const style=`--tear:polygon(${pts.join(',')});--tilt:${(r()*5.6-2.8).toFixed(2)}deg;--tape:${shade};--pad:${(9+r()*16).toFixed(0)}px;--lift:${(r()*3).toFixed(1)}px`;
+  const style=`--tear:polygon(${pts.join(',')});--tilt:${(r()*3.4-1.7).toFixed(2)}deg;--fs:${Math.max(.66,Math.min(1,10/Math.max(1,...String(name).split(/[\s-]+/).map(w=>w.length)))).toFixed(2)};--tape:${shade};--pad:${(9+r()*16).toFixed(0)}px;--lift:${(r()*3).toFixed(1)}px`;
   let slant=r()*6-3;                                  // the whole word leans one way, each letter wanders around that
-  const words=String(name).split(' ').map(w=>'<b>'+[...w].map(c=>`<i style="--y:${(r()*2.6-1.3).toFixed(2)}px;--r:${(slant+r()*7-3.5).toFixed(1)}deg;--z:${(.93+r()*.16).toFixed(2)};--k:${(r()*1.4-.5).toFixed(2)}px;--o:${(.84+r()*.16).toFixed(2)}">${esc(c)}</i>`).join('')+'</b>');
+  const words=String(name).split(' ').map(w=>w.split('-').map((x,i,all)=>i<all.length-1?x+'-':x).filter(Boolean).map(part=>'<b>'+[...part].map(c=>`<i style="--y:${(r()*2.6-1.3).toFixed(2)}px;--r:${(slant+r()*7-3.5).toFixed(1)}deg;--z:${(.93+r()*.16).toFixed(2)};--k:${(r()*1.4-.5).toFixed(2)}px;--o:${(.84+r()*.16).toFixed(2)}">${esc(c)}</i>`).join('')+'</b>').join(''));
   return `<span style="${style}">${words.join(' ')}</span>`;
 }
-const LAMPS=[['video','VID','Video and format'],['media','MED','Media and space'],['power','PWR','Power, fans and heat'],['tc','TC','Timecode'],['alarm','ALM','Other alarm']];
+const LAMPS=[['video','VID','Video and format'],['audio','AUD','Audio settings'],['media','MED','Media and space'],['power','PWR','Power, fans and heat'],['tc','TC','Timecode'],['alarm','ALM','Other alarm']];
 function tile(d,fresh){
   const waiting=d.online===null;
   const state=waiting?'Checking…':(d.online?(d.state||'Online'):'Offline');
@@ -2115,12 +2181,13 @@ function tile(d,fresh){
       ${left?`<div class="note">${esc(left)}</div>`:''}
       ${d.fit?`<div class="note">${esc(d.fit)}</div>`:''}
       ${d.audio_note?`<div class="note aud">${esc(d.audio_note)}</div>`:''}
+      ${d.tc_note?`<div class="note amb">${esc(d.tc_note)}</div>`:''}
       ${why?`<div class="why">${why}</div>`:''}
       ${why?`<div class="whys">${d.alerts.slice(0,3).map(a=>`<span class="${a.level}">${esc(a.short||a.msg)}</span>`).join('')}${d.alerts.length>3?`<span class="more">and ${d.alerts.length-3} more</span>`:''}</div>`:''}
       ${d.hidden?`<div class="note hid">${d.hidden} alarm${d.hidden===1?'':'s'} hidden</div>`:''}
       <div class="lamps">${LAMPS.map(([k,t,full])=>(k!=='alarm'||d.lamps[k])?`<span class="${d.lamps[k]||''}" title="${full}"><i></i>${t}</span>`:'').join('')}</div>
     </div>
-    <div class="umd">${tape(d.name,q)}<span>${esc(d.host.replace(/^\d+\.\d+\./,'.'))}</span></div>
+    <div class="umd">${tape(d.name,q)}<span title="Open this deck's own web page">${esc(d.host.replace(/^\d+\.\d+\./,'.'))}</span></div>
   </button>`;
 }
 
@@ -2268,6 +2335,7 @@ function renameOnTape(id,strip){
   box.onblur=()=>finish(true);
 }
 $('wall').onclick=e=>{const b=e.target.closest('.deck'); if(!b) return;
+  if(e.target.closest('.umd>span:last-child')){ const d=S.decks.find(x=>x.id===b.dataset.id); if(d) window.open('http://'+d.host+'/','_blank','noopener'); return; }
   const strip=e.target.closest('.umd>span:first-child'); if(strip&&document.documentElement.dataset.look==='rack'){ renameOnTape(b.dataset.id,strip); return; }
   openId=b.dataset.id; fillDeck(true); $('dlgDeck').showModal();};
 $('close').onclick=()=>$('dlgDeck').close(); $('dlgDeck').addEventListener('close',()=>openId=null);
@@ -2279,13 +2347,14 @@ function fillDeck(force){
   const row=q=>`<div class="kv">${esc(q.label)}: <b>${esc(q.value||'blank')}</b><small class="pid">${esc(q.id)}</small></div>`;
   const fold=(k,title,body)=>`<details data-k="${k}" ${openSecs.has(k)?'open':''}><summary>${title}</summary>${body}</details>`;
   let h=`<label for="nm" class="lbl">Name on the tape</label><input id="nm" type="text" maxlength="60" value="${esc(d.name)}" autocomplete="off">`;
-  h+=`<p class="stat">${esc(d.online===false?'Offline':(d.state||'Checking…'))}${d.sysname&&d.sysname!==d.name?' · the deck calls itself '+esc(d.sysname):''}</p>`;
+  h+=`<p class="stat">${esc(d.online===false?'Offline':(d.state||'Checking…'))}${d.sysname&&d.sysname!==d.name?' · the deck calls itself '+esc(d.sysname):''} · <a href="http://${esc(d.host)}/" target="_blank" rel="noopener" style="color:inherit">Open this deck's own page</a></p>`;
   if(d.alerts.length) h+=`<div class="readout">${d.alerts.map(a=>`<div class="${a.level}">${esc(a.msg)}</div>`).join('')}</div>`;
   const full=[d.format,d.codec,d.audio_line?'Audio '+d.audio_line:''].filter(Boolean);
-  if(full.length) h+=`<p class="full"><b>${full.map(esc).join('<br>')}</b>${d.format_in?'<br>Input now '+esc(d.format_in):''}${d.clip?'<br>Clip '+esc(d.clip):''}${d.audio_note?'<br>'+esc(d.audio_note):''}</p>`;
+  if(full.length) h+=`<p class="full"><b>${full.map(esc).join('<br>')}</b>${d.format_in?'<br>Input now '+esc(d.format_in):''}${d.clip?'<br>Clip '+esc(d.clip):''}${d.audio_note?'<br>'+esc(d.audio_note):''}${d.tc_note?'<br>'+esc(d.tc_note)+'. Timecode is not moving, and this source should always run.':''}</p>`;
   h+=`<label class="chk"><input type="checkbox" id="exp" ${d.expect?'checked':''}><span>Alert if not recording while armed<small>Off for a spare or playback deck.</small></span></label>`;
   h+=`<label class="chk"><input type="checkbox" id="tcc" ${d.tc_check?'checked':''}><span>Alert if timecode stops during a record<small>Off if its timecode does not run while recording.</small></span></label>`;
-  h+=`<label class="chk"><input type="checkbox" id="cmpc" ${d.compare?'checked':''}><span>Compare with the other decks<small>Off if this deck is meant to be different.</small></span></label>`;
+  h+=`<label class="chk"><input type="checkbox" id="cmpc" ${d.compare?'checked':''}><span>Compare format and codec with the other decks<small>Off if this deck is meant to record something different.</small></span></label>`;
+  h+=`<label class="chk"><input type="checkbox" id="cmpa" ${d.compare_audio?'checked':''} ${d.compare?'':'disabled'}><span>Compare audio with the other decks<small>Off if this deck is meant to have different audio, such as 16 channels on a program deck.</small></span></label>`;
   if(d.can_hide||d.hidden){ h+='<div class="row" style="justify-content:flex-start;margin:10px 0 0">';
     if(d.can_hide) h+=`<button id="hide">Hide ${d.can_hide} current alarm${d.can_hide===1?'':'s'}</button>`;
     if(d.hidden) h+=`<button id="unhide" class="quiet">Show ${d.hidden} hidden</button>`;
@@ -2302,7 +2371,8 @@ function fillDeck(force){
   $('nm').onchange=e=>{const v=e.target.value.trim(); if(!v){e.target.value=d.name;return;} post('/api/deck',{id:d.id,name:v}).then(()=>{$('dName').textContent=v+'  ('+d.host+')'; tick();}).catch(x=>alert(x.message));};
   $('nm').onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();e.target.blur();}};
   $('exp').onchange=e=>post('/api/deck',{id:d.id,expect:e.target.checked}).catch(x=>alert(x.message));
-  $('cmpc').onchange=e=>post('/api/deck',{id:d.id,compare:e.target.checked}).catch(x=>alert(x.message));
+  $('cmpc').onchange=e=>post('/api/deck',{id:d.id,compare:e.target.checked}).then(()=>tick().then(()=>fillDeck(true))).catch(x=>alert(x.message));
+  $('cmpa').onchange=e=>post('/api/deck',{id:d.id,compare_audio:e.target.checked}).catch(x=>alert(x.message));
   $('tcc').onchange=e=>post('/api/deck',{id:d.id,tc_check:e.target.checked}).catch(x=>alert(x.message));
   if($('hide')) $('hide').onclick=()=>post('/api/deck',{id:d.id,dismiss:true}).then(()=>{tick().then(()=>fillDeck(true));}).catch(x=>alert(x.message));
   if($('unhide')) $('unhide').onclick=()=>post('/api/deck',{id:d.id,undismiss:true}).then(()=>{tick().then(()=>fillDeck(true));}).catch(x=>alert(x.message));
