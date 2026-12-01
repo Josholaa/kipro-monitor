@@ -21,7 +21,7 @@ import sim_show as sim                                   # the same pretend deck
 DECKS = [("Ultra 1 Main", "u"), ("Ultra 2 Backup", "u"), ("Ultra 3 ISO", "u"), ("GO 1", "g"), ("GO 2", "g"), ("Ultra 4 Spare", "u")]
 FIRST_DECK_PORT = 9701
 # what each button does to a pretend deck, and which kinds of deck have it
-ACTIONS = [("rec", "Recording", "ug"), ("freeze", "Timecode frozen", "ug"), ("video", "Video hit", "u"), ("low", "Drive nearly full", "ug"),
+ACTIONS = [("rec", "Recording", "ug"), ("freeze", "Timecode frozen", "ug"), ("novid", "No video", "ug"), ("video", "Video hit", "u"), ("noltc", "Timecode feed pulled", "u"), ("low", "Drive nearly full", "ug"),
            ("unformatted", "Media unformatted", "u"), ("odd", "Different format or codec", "ug"), ("audio", "Different audio", "u"), ("off", "Not answering", "ug")]
 states = []
 
@@ -38,6 +38,8 @@ def apply(st, what, on):
     if what == "rec": st.rec = on
     elif what == "freeze": st.tc_run = not on
     elif what == "video": st.flag = on
+    elif what == "novid": st.novid = on
+    elif what == "noltc": st.noltc = on
     elif what == "unformatted": st.unf = on
     elif what == "off": st.off = on
     elif what == "low":

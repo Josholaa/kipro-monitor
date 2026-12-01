@@ -75,7 +75,13 @@ Learned on real hardware. Do not re-guess these.
 - **Alarms** (`eParamID_…_Alarm`) are base64 protobuf. Field 1 is non-zero while raised; the deck's own
   wording is in field 3. They latch until cleared on the deck. See `decode_alarm`.
 - **Ultra, loss of video:** `eParamID_DetectInputFormat` does not change on a brief loss. The
-  `Input_Format_Changed` alarm is what catches it.
+  `Input_Format_Changed` alarm is what catches it. On a 13 second pull while recording (1 Dec 2026, Ultra
+  Plus) `DetectInputFormat` went to "No Input" at once and `eParamID_RecordFormat` to "Record Inhibited".
+  `No_Video_Input_Alarm` never raised. `Input_Format_Changed` raised only when the video came back.
+- **No video is red before the record too.** "No video input" (and a GO channel with no video) is `crit` on
+  any deck that should be recording, armed or not. The owner asked for this: he needs to know before he
+  rolls. The other video alarms stay amber until armed. **Not confirmed:** a pull on an idle deck. The owner
+  said an idle deck showed nothing; the file he then sent only had a pull during a record.
 - **Ultra, media:** free space is only a percentage (`eParamID_CurrentMediaAvailable`). There is no drive
   size, so time left can only come from watching it fall.
 - **Ultra, Encode Type:** there are many copies. `eParamID_EncodeType` is the live one in single-channel
@@ -109,9 +115,13 @@ Read from a 14 deck show on 30 Nov 2026 (Ultra Plus, Ultra 12G, GO), from the sa
   its last percentage. The tile hides the space bar then.
 - **Timecode source:** `eParamID_TimecodeIn` is "LTC" on the Ultras and, on the GO, one of "Timecode Value",
   "LTC on Analog In", "Time of Day", "Channel 1" to "Channel 4". No model has a timecode alarm. The TC lamp
-  goes amber, with a note, when the source is not a preset and the timecode is not moving. **Not confirmed:**
-  what a deck reports when its LTC feed dies (it may keep counting by itself). The owner was asked to pull
-  LTC from an idle deck for 30 seconds with readings being saved. Until then this must not be a warning.
+  goes amber, with a note, when the source is not a preset and the timecode is not moving.
+- **Ultra, LTC pulled** (seen 1 Dec 2026 on an Ultra Plus, a 6 second pull while recording): the deck keeps
+  counting by itself, so `TransportTimecode` and `DisplayTimecode` never stop. `eParamID_InputTimecode`, which
+  only comes on the event stream, holds still while events keep arriving. That is the `tcin` warning
+  ("Timecode input stopped"), amber, after 5 seconds. The same value also holds still for about 4 seconds as
+  a record starts, so the check waits 10 seconds after a start or stop. Run over 13 hours of 12 Ultras it
+  never fired falsely. The GO sends no `InputTimecode`, so the GO is **not covered**.
 - **Near Under Volt alarm:** does not latch. On that show it raised and cleared itself within 3 to 9 seconds,
   14 times in 13 hours (12 on the Ultra 12G, 2 on one Ultra Plus), always while idle. `eParamID_MainVoltage`
   read "0.0" on every Ultra, so the real voltage can not be read this way.

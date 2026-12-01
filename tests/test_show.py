@@ -75,5 +75,16 @@ check('8 idle Ultra judged, with caveat', 'same size as last time' in s['decks']
 post('/api/settings',{'show_length':'1'}); time.sleep(4); s=st()
 check('8 too short for a 1h plan (bare 1 = 1 hour)', s['show_minutes']==60 and any('the plan is 1h 00m' in m for m in al(s,3)), al(s,3))
 ctl(13,s_enc='DNxHD SQ (145)'); time.sleep(11); s=st(); check('9 codec changed: old rate not reused', 'judged once this deck records' in s['decks'][2]['fit'], (s['decks'][2]['fit'],al(s,2)))
+# no video and no incoming timecode on idle decks, with the show not armed
+post('/api/settings',{'armed':False}); ctl(13,rec=0,novid=1); ctl(14,rec=0,novid=1); ctl(12,rec=0,noltc=1); time.sleep(14); s=st()
+lv=lambda i,word: [a['level'] for a in s['decks'][i]['alerts'] if word in a['msg']]
+check('10a idle Ultra, not armed: no video is red', (not s['armed']) and (not s['decks'][2]['recording']) and lv(2,'No video input')==['crit'] and s['decks'][2]['lamps']['video']=='crit', (s['armed'],s['decks'][2]['state'],s['decks'][2]['alerts']))
+check('10b idle GO, not armed: no video on a channel is red', lv(3,'No video on channel 1')==['crit'], s['decks'][3]['alerts'])
+check('10c timecode feed pulled: amber warning, timecode lamp amber, deck timecode still moving', lv(1,'Timecode input stopped')==['warn'] and s['decks'][1]['lamps']['tc']=='warn', (s['decks'][1]['alerts'],s['decks'][1]['lamps']))
+check('10d decks with video and timecode stay clean', not lv(0,'No video') and not lv(0,'Timecode input') and not lv(2,'Timecode input'), (s['decks'][0]['alerts'],s['decks'][2]['alerts']))
+post('/api/deck',{'id':s['decks'][2]['id'],'expect':False}); time.sleep(4); s=st()
+check('10e a deck not meant to record: no video is amber only', lv(2,'No video input')==['warn'], s['decks'][2]['alerts'])
+post('/api/deck',{'id':s['decks'][2]['id'],'expect':True}); ctl(13,novid=0); ctl(14,novid=0); ctl(12,noltc=0); time.sleep(14); s=st()
+check('10f video and timecode back: both clear', not lv(2,'No video') and not lv(3,'No video') and not lv(1,'Timecode input'), [d['alerts'] for d in s['decks'][1:4]])
 print('ALL PASS' if ok else 'SOME FAILED')
 sys.exit(0 if ok else 1)

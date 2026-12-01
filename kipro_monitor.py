@@ -69,6 +69,7 @@ P_CLIP = "eParamID_CurrentClip"
 P_NAME = "eParamID_SysName"
 P_TC = "eParamID_DisplayTimecode"
 P_TTC = "eParamID_TransportTimecode"
+P_TCIN = "eParamID_InputTimecode"       # the timecode arriving at the deck, on the event stream only
 CORE = [P_TRANSPORT, P_MEDIA, P_CLIP, P_NAME]
 
 # Extra read-only parameters picked out of each deck's own parameter list.
@@ -156,7 +157,7 @@ LAMPS = ("video", "audio", "media", "power", "tc", "alarm")
 LAMP_RES = (("audio", re.compile(r"^p:.*(Audio|2_Channel)")),
             ("media", re.compile(r"^(media-|eta-|fit$|nousb$|sloterr-)|^p:.*(Media|Storage|Slot|Rollover|USB)")),
             ("power", re.compile(r"^p:.*(Volt|PS_\d|Fan|Temp|Power)")),
-            ("tc", re.compile(r"^tcstuck$|^p:.*Timecode")),
+            ("tc", re.compile(r"^tcstuck$|^tcin$|^p:.*Timecode")),
             ("video", re.compile(r"^mis-|^p:.*(Input|Video|Format|Genlock|AV_Mismatch|Dropped|Frame|Output)")))
 
 
@@ -171,7 +172,7 @@ def lamps_for(alerts, good=None):
     return out
 
 
-SHORT = {"offline": "No response", "badreply": "Bad reply", "notrec": "Not recording", "tcstuck": "Timecode stopped",
+SHORT = {"offline": "No response", "badreply": "Bad reply", "notrec": "Not recording", "tcstuck": "Timecode stopped", "tcin": "No timecode in",
          "nousb": "No USB media", "fit": "Short on space", "mis-format": "Format differs", "mis-codec": "Codec differs",
          "mis-file": "File type differs"}
 
@@ -285,10 +286,12 @@ BENIGN = {"", "0", "ok", "uninitialized", "off", "none", "no", "normal", "clear"
           "no alarm", "no alarms", "inactive", "disabled", "n/a", "no warning"}
 HOST_RE = re.compile(r"^[A-Za-z0-9.\-]+(:\d{1,5})?$")
 
-VERSION = "18"
+VERSION = "19"
 NOTREC_HOLD = 6.0       # with auto-arm on, a stopped deck alerts after this many seconds (lets a stop-all disarm first)
 PARTIAL_ROLL = 15.0     # auto-arm when most decks have been recording this long, so a deck that never started alerts
 TC_STUCK = 8.0          # recording but timecode frozen this long = alert
+TCIN_LOST = 5.0         # incoming timecode frozen this long = the feed is gone
+TCIN_SETTLE = 10.0      # a real Ultra freezes its incoming timecode for about 4 seconds as a record starts
 
 DEFAULT_CONFIG = {"record": False, "poll_seconds": 2, "media_warn_pct": 15, "media_warn_min": 20, "auto_arm": True,
                   "armed": False, "look": "rack", "show_minutes": 0, "devices": []}
@@ -711,6 +714,10 @@ class Deck:
         self.tc_changed_at = 0.0
         self.tc_live = False        # timecode has been seen to move on this deck
         self.tc_first = 0.0         # when a timecode was first read from this deck
+        self.tcin = ""              # incoming timecode, as last reported on the event stream
+        self.tcin_at = 0.0          # when the deck last reported it
+        self.tcin_changed_at = 0.0  # when its value last changed
+        self.state_changed_at = 0.0 # when the deck last started or stopped recording
         self.media_last = {}        # (drive, unit) -> last reading
         self.media_hist = {}        # (drive, unit) -> times the reading dropped during this recording
         self.cmp = None             # what this deck records, for comparing with the other decks
@@ -858,6 +865,7 @@ class Deck:
         tc = values.get(P_TTC, {}).get("value") or self.tc
         if rec and self.rec_since is None:
             self.rec_since, self.media_hist, self.tc_changed_at = now, {}, now
+            self.state_changed_at = now
             self.rec_clip = ""
             history({"kind": "roll", "deck": self.cfg["name"], "tc": tc, "late": not self.tracked})
         if rec:
@@ -865,6 +873,7 @@ class Deck:
         if not rec and self.rec_since is not None:
             self.learn_rates()
             self.rec_since, self.notrec_since = None, now
+            self.state_changed_at = now
             history({"kind": "cut", "deck": self.cfg["name"], "tc": tc, "clip": self.rec_clip})
         self.tracked = True
         if tc != self.tc_last:
@@ -934,6 +943,10 @@ class Deck:
                     for e in ev:
                         if isinstance(e, dict) and e.get("param_id") == P_TC and e.get("str_value"):
                             self.tc = str(e["str_value"])
+                        if isinstance(e, dict) and e.get("param_id") == P_TCIN and e.get("str_value"):
+                            if str(e["str_value"]) != self.tcin:
+                                self.tcin, self.tcin_changed_at = str(e["str_value"]), t0
+                            self.tcin_at = time.time()
                     if REC.on and ev:        # at most one saved event per parameter per second
                         keep = {}
                         for e in ev:
@@ -1048,8 +1061,19 @@ class Deck:
                     and now - max(self.tc_changed_at, self.rec_since) >= TC_STUCK):
                 alerts.append({"key": "tcstuck", "level": "crit", "msg": "Timecode stopped while recording"})
             alerts.extend(media_alerts)
-            # no video is red while armed on a deck that should be recording, amber otherwise
+            # Video alarms (format changed, dropped frames) are red while armed on a deck that should be
+            # recording, amber otherwise. No video at all right now is red on any deck that should be
+            # recording, armed or not: the owner needs to know before he rolls, not after.
             video_level = "crit" if CONFIG.get("armed") and cfg.get("expect", True) else "warn"
+            novideo_level = "crit" if cfg.get("expect", True) else "warn"
+            # Incoming timecode. Seen on a real Ultra Plus (1 Dec 2026): with LTC pulled the deck keeps
+            # counting by itself, so its own timecode never stops, but eParamID_InputTimecode holds still.
+            tc_from = (values.get("eParamID_TimecodeIn") or {}).get("text", "")
+            if (self.tcin and tc_from and not tc_from.lower().startswith(("timecode value", "tc value"))
+                    and cfg.get("tc_check", True) and now - self.tcin_at < 4
+                    and now - self.tcin_changed_at >= TCIN_LOST and now - self.state_changed_at >= TCIN_SETTLE):
+                alerts.append({"key": "tcin", "level": "warn",
+                               "msg": "Timecode input stopped (%s). The deck is counting by itself" % tc_from})
             # coded alarm flags: if most of them read "raised" at once the decode is wrong for
             # this firmware, so stay quiet rather than cry wolf
             flags = {p: decode_alarm(values[p]["value"]) for p, x in extras.items() if x["kind"] == "flag" and p in values}
@@ -1087,14 +1111,14 @@ class Deck:
                             continue
                         lvl, msg = "crit", "%s: %s" % (label, shown)
                     if lvl == "video":
-                        lvl = video_level
+                        lvl = novideo_level if p == P_INPUT and low == "no input" else video_level
                 elif x["kind"] == "input":      # a Ki Pro GO channel
                     en = values.get("eParamID_Ch%dEnable" % x["n"])
                     if en and (en["value"].strip() == "0" or en["text"].lower() == "disable"):
                         continue
                     if not (v["value"].strip() == "0" or low in ("unknown", "no input", "error")):
                         continue
-                    lvl, msg = video_level, "No video on channel %d" % x["n"]
+                    lvl, msg = novideo_level, "No video on channel %d" % x["n"]
                 else:
                     if v["value"].strip() in ("0", "") or low in BENIGN:
                         continue
