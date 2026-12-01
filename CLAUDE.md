@@ -30,8 +30,9 @@ monitor makes to a deck are reads: `GET /config?action=get&paramid=…`, `GET /d
   lose video and so on. The owner has no Ki Pro at home, so show him each new feature working there.
 - **Show report** (`/report`, `build_report`): record starts and stops and every event are kept in a history
   file next to the settings, and turned into a per-day report with a spreadsheet download.
-- **Audio settings** (`kind: "audio"`): whatever a deck's own list calls audio is shown in the tile detail
-  view. Shown only. Nothing about audio may alert until a readings file from a real deck shows what it means.
+- **Audio** (`kind: "audio"`, `audio_line`): the tile shows channel count and audio input, such as
+  "Audio 16 ch, SDI/Fiber". Every audio setting a deck lists is in the tile detail view. Shown only. Nothing
+  about audio may alert.
 - **Saving deck readings** (`Recorder`, under Decks on the page): writes what the decks answer to a
   `kipro-readings-….jsonl` file, one line of JSON per reading, only when a reading changes. It also makes one
   slow, complete read of every parameter a deck lists, and holds that off while the deck is recording.
@@ -47,7 +48,19 @@ monitor makes to a deck are reads: `GET /config?action=get&paramid=…`, `GET /d
 - `Handler` serves the page and a small JSON API. Settings live in a JSON file next to the script, or in
   the user's profile for the packaged app.
 - Alert levels: `crit` is red, flashes and beeps until acknowledged; `warn` is amber and silent.
-- Four looks, chosen by `data-look` on `<html>`. The page must work on a phone and with no internet.
+- Two looks, chosen by `data-look` on `<html>`: Rack (the default, designed with the owner on 1 Dec 2026)
+  and Table. The page must work on a phone and with no internet.
+- Rack look: a tally bar across the top of each tile is red only while recording, the timecode sits in an
+  amber window, the name is board tape, and five lamps (`lamps_for`: video, media, power, timecode, other)
+  show which kind of thing is wrong. A real problem also turns the whole faceplate red.
+  The owner rejected flat, stock-looking tiles: keep it looking like real gear and a little handmade (torn
+  marker tape per deck from `tape()`, seven segment timecode from `segs()`, round LED lamps, screws, a
+  printed paper log, pop ups as panels).
+- Tiles stay short on words, by the owner's choice: one short line for format, codec and audio (`spec`, the
+  part that differs from most decks is amber), a warning as a few words (`short_alert`), no clip name. The
+  full wording is in the view opened by choosing a tile, where long lists are folded away.
+- Naming: choosing the tape renames a deck in place (`renameOnTape`, `/api/deck` with `name`). The Decks
+  window is a row per deck; it still saves the old "name, address" text underneath.
 
 ## What the decks really do
 
@@ -71,9 +84,31 @@ Learned on real hardware. Do not re-guess these.
 - **GO, video:** per channel, `eParamID_Channel_N_InputFormat`, skipping channels where
   `eParamID_ChNEnable` is off.
 
-Not yet seen on real decks, so treat as unproven: the show report's clip names and timecode, every audio
-setting, saving deck readings (how long a complete read takes on a
-real deck, and how busy the event stream is), the unformatted-media and other media alarms, the GO's
+Read from a 14 deck show on 30 Nov 2026 (Ultra Plus, Ultra 12G, GO), from the saved readings files:
+
+- **Ultra, audio:** `eParamID_AudioChannels` is "2 Channels", "8 Channels" or "16 Channels".
+  `eParamID_AudioInSelect` is SDI/Fiber, Analog, HDMI or AES. There is also `eParamID_AudioInSelectCh1`–`4`
+  ("SDI/Fiber (1-16)", "AES (1/2)" and so on). The tile uses the per-channel ones in multi-channel mode.
+  Which of the two the deck obeys there is **not confirmed**: every deck was on SDI/Fiber.
+- **Ultra:** `eParamID_ChannelsToRecord` counts video channels, not audio.
+- **GO, audio:** `eParamID_AudioInput_1`–`4`, "Follows Video" or "Analog". The GO has no channel count.
+- **GO, clip name:** `eParamID_CurrentClip` is blank while recording and only fills in after stop.
+- **Ultra, clip name:** `eParamID_CurrentClip` holds the file name while recording and "N/A" when idle.
+- **Complete read:** 285 to 315 parameters, 32 to 35 seconds per deck, none missed.
+- **Event stream:** timecode arrives about 12 times a second per deck. Eleven hours of 14 decks made a
+  230 MB file, nearly all timecode. The GO sends no `DisplayTimecode` events.
+- **GO, USB ports:** a port that no enabled channel records to reports `Media_Slot_N_State` "Error" with
+  zero capacity. The owner confirmed ports 3 and 4 were unused that night. So a port error only alerts when
+  an enabled channel's `eParamID_Channel_N_Main_Record_Destination` or `…_Backup_Record_Destination`
+  ("USB Port 3", "None") points at that port.
+- **Near Under Volt alarm:** does not latch. On that show it raised and cleared itself within 3 to 9 seconds,
+  14 times in 13 hours (12 on the Ultra 12G, 2 on one Ultra Plus), always while idle. `eParamID_MainVoltage`
+  read "0.0" on every Ultra, so the real voltage can not be read this way.
+- **Audio notes:** a deck whose audio differs from most decks of its model gets a grey note on the tile
+  (`audio_notes`), never an alert. On that show 4 Ultras were on 16 channels and 8 on 2. Whether that was on purpose is not known.
+
+Not yet seen on real decks, so treat as unproven: the show report's timecode, any audio setting other than
+the ones above, the unformatted-media and other media alarms, the GO's
 per-channel and per-port alarms, the stuck-timecode check, the network search, and the time-left and
 space-for-the-show estimates.
 

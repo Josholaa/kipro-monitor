@@ -76,7 +76,7 @@ MEDIA_RE = re.compile(r"MediaAvailable|PercentRemain|MediaRemain|PercentFree", r
 ALARM_RE = re.compile(r"Alarm|Warning|DroppedFrame")
 INPUT_RE = re.compile(r"Detect\w*Input\w*Format|Input\w*Detect|Input\w*Status", re.I)
 MAX_EXTRAS = 40
-MAX_AUDIO = 12                  # audio settings shown per deck. Shown only: none has been checked on a real deck
+MAX_AUDIO = 12                  # other audio settings shown per deck, on top of the known ones. Shown only, never alerted on
 
 # Status readouts confirmed on a real Ki Pro Ultra. Each is tried on every deck; ones a
 # deck does not have are dropped after three misses. Values are matched by their text.
@@ -151,6 +151,45 @@ SAME_AS = {"p:eParamID_No_Media_Installed_Alarm": "p:eParamID_SelectedSlot",
 INFO = {}
 
 
+LAMPS = ("video", "media", "power", "tc", "alarm")
+LAMP_RES = (("media", re.compile(r"^(media-|eta-|fit$|nousb$|sloterr-)|^p:.*(Media|Storage|Slot|Rollover|USB)")),
+            ("power", re.compile(r"^p:.*(Volt|PS_\d|Fan|Temp|Power)")),
+            ("tc", re.compile(r"^tcstuck$|^p:.*Timecode")),
+            ("video", re.compile(r"^mis-|^p:.*(Input|Video|Format|Genlock|AV_Mismatch|Dropped|Frame|Output)")))
+
+
+def lamps_for(alerts):
+    """Which of a tile's lamps are lit, and how badly. Anything that fits no lamp lights the last one."""
+    out = dict.fromkeys(LAMPS, "")
+    for a in alerts:
+        lamp = next((name for name, rx in LAMP_RES if rx.search(a["key"])), "alarm")
+        if out[lamp] != "crit":
+            out[lamp] = a["level"]
+    return out
+
+
+SHORT = {"offline": "No response", "badreply": "Bad reply", "notrec": "Not recording", "tcstuck": "Timecode stopped",
+         "nousb": "No USB media", "fit": "Short on space", "mis-format": "Format differs", "mis-codec": "Codec differs",
+         "mis-file": "File type differs"}
+
+
+def short_alert(a):
+    """A few words for the tile. The full sentence stays in the tile detail view and the events list."""
+    key, msg = a["key"], a["msg"]
+    if key in SHORT:
+        return SHORT[key]
+    if key.startswith("p:") and key[2:] in FLAGS:
+        return FLAGS[key[2:]][0]
+    if key.startswith("media-"):
+        return msg.replace(":", "").replace(" left", "")            # "USB 1 low 3%"
+    if key.startswith("sloterr-"):
+        return msg.replace(": media", "")                           # "USB 3 error"
+    if key.startswith("eta-"):
+        return msg.replace(": about", "")                           # "USB 1 12 min left"
+    words = re.split(r"[:,.]", msg)[0].strip()
+    return words if len(words) <= 30 else words[:29].rstrip() + "…"
+
+
 def decode_alarm(b64):
     """Returns (raised, deck's wording) for a coded alarm value, or None if it can't be read."""
     if not b64.strip():
@@ -217,6 +256,14 @@ def known_extras():
         out["eParamID_EncodeType_MultiChnl_Ch%d" % n] = {"label": "Channel %d Encode Type" % n, "kind": "cfg"}
         out["eParamID_EncodeType_High_FR_MultiChnl_Ch%d" % n] = {"label": "Channel %d Encode Type, high frame rates" % n, "kind": "cfg"}
         out["eParamID_EncodeType_Low_FR_MultiChnl_Ch%d" % n] = {"label": "Channel %d Encode Type, low frame rates" % n, "kind": "cfg"}
+        # Audio input per channel. Names read from real decks on 30 Nov 2026: InSelectChN on the Ultra, Input_N on the GO
+        # Ki Pro GO: which USB port each channel records to. Names read from real decks on 30 Nov 2026
+        out["eParamID_Channel_%d_Main_Record_Destination" % n] = {"label": "Channel %d records to" % n, "kind": "cfg", "n": n}
+        out["eParamID_Channel_%d_Backup_Record_Destination" % n] = {"label": "Channel %d backup records to" % n, "kind": "cfg", "n": n}
+        out["eParamID_AudioInSelectCh%d" % n] = {"label": "Channel %d audio input" % n, "kind": "audio"}
+        out["eParamID_AudioInput_%d" % n] = {"label": "Channel %d audio input" % n, "kind": "audio"}
+    out["eParamID_AudioChannels"] = {"label": "Audio channels", "kind": "audio"}      # Ultra only: 2, 8 or 16
+    out["eParamID_AudioInSelect"] = {"label": "Audio input", "kind": "audio"}         # Ultra only
     for pid, label in (("eParamID_EncodeChannels", "Encode channels"), ("eParamID_ChannelsToRecord", "Channels to record"),
                        ("eParamID_EncodeType", "Encode Type, main setting"),
                        ("eParamID_EncodeType_High_FR", "Encode Type, high frame rates"),
@@ -234,15 +281,15 @@ BENIGN = {"", "0", "ok", "uninitialized", "off", "none", "no", "normal", "clear"
           "no alarm", "no alarms", "inactive", "disabled", "n/a", "no warning"}
 HOST_RE = re.compile(r"^[A-Za-z0-9.\-]+(:\d{1,5})?$")
 
-VERSION = "15"
+VERSION = "16"
 NOTREC_HOLD = 6.0       # with auto-arm on, a stopped deck alerts after this many seconds (lets a stop-all disarm first)
 PARTIAL_ROLL = 15.0     # auto-arm when most decks have been recording this long, so a deck that never started alerts
 TC_STUCK = 8.0          # recording but timecode frozen this long = alert
 
 DEFAULT_CONFIG = {"record": False, "poll_seconds": 2, "media_warn_pct": 15, "media_warn_min": 20, "auto_arm": True,
-                  "armed": False, "look": "showpocket", "show_minutes": 0, "devices": []}
+                  "armed": False, "look": "rack", "show_minutes": 0, "devices": []}
 AUTO = {"suppress": False, "partial_since": None, "rolling": False}
-LOOKS = ("showpocket", "multiview", "rack", "table")
+LOOKS = ("rack", "table")          # an older setting for a look that is gone falls back to the first
 SCAN_PORT = int(os.environ.get("KIPRO_SCAN_PORT", "80"))
 
 config_lock = threading.Lock()
@@ -663,6 +710,8 @@ class Deck:
         self.media_hist = {}        # (drive, unit) -> times the reading dropped during this recording
         self.cmp = None             # what this deck records, for comparing with the other decks
         self.mismatch = []          # warnings from that comparison
+        self.audio_notes = []       # quiet notes from it about audio. Never alerts
+        self.audio_odd = False      # this deck's audio differs from most
         self.ev_saved = {}          # param id -> when one of its events was last saved to the readings file
         self.tracked = False        # False until this deck has been looked at once
         self.rec_clip = ""          # clip name read while the current record runs, for the show report
@@ -920,10 +969,25 @@ class Deck:
         slots = {x["n"]: (p, values[p]) for p, x in extras.items() if x["kind"] == "slot" and p in values}
         if slots:               # Ki Pro GO: one reading per USB port, only mounted ports count
             media, mounted = None, 0
+            # A real GO reports "Error" on a USB port that no enabled channel records to (seen on two decks
+            # for a whole show). So a port error only counts when an enabled channel points at that port.
+            # If the deck does not say where its channels record, every port counts, as before.
+            used, told = set(), False
+            for ch in range(1, 5):
+                en = values.get("eParamID_Ch%dEnable" % ch) or {}
+                off = en.get("value", "").strip() == "0" or en.get("text", "").lower() == "disable"
+                for part in ("Main", "Backup"):
+                    dv = values.get("eParamID_Channel_%d_%s_Record_Destination" % (ch, part))
+                    if dv:
+                        told = True
+                        port = re.search(r"\d", dv["text"] or "")
+                        if port and not off:
+                            used.add(int(port.group(0)))
             for n in sorted(slots):
                 sp, sv = slots[n]
                 if not is_mounted(sv):
-                    if (sv["text"].lower() == "error" or (not sv["text"] and sv["value"] == "9")) and sp not in ignore:
+                    if ((sv["text"].lower() == "error" or (not sv["text"] and sv["value"] == "9")) and sp not in ignore
+                            and (n in used or not told)):
                         media_alerts.append({"key": "sloterr-%d" % n, "level": "crit", "msg": "USB %d: media error" % n})
                     continue
                 mounted += 1
@@ -1063,6 +1127,11 @@ class Deck:
             enc = ", ".join(x for x in parts if x)
             codec = ", ".join(x for x in (ftype, enc) if x)
             codec_sure = True
+            # The GO has no channel count setting, only where each channel takes its audio from
+            ins = [(n, txt("eParamID_AudioInput_%d" % n)) for n in on]
+            ins = [(n, a) for n, a in ins if a]
+            audio_line = ins[0][1] if len({a for _, a in ins}) == 1 else ", ".join("Ch%d %s" % c for c in ins)
+            ach, ain = "", audio_line
         else:                                       # Ki Pro Ultra
             detected = txt(P_INPUT)
             if detected.lower() not in not_a_format and detected != fmt:
@@ -1089,14 +1158,43 @@ class Deck:
             codec_sure = all(shown)
             enc = shown[0] if len(set(shown)) == 1 else ", ".join("Ch%d %s" % (n + 1, x) for n, x in enumerate(shown) if x)
             codec = ", ".join(x for x in (enc, ftype) if x)
+            # Audio: channel count and input, in the deck's own words. In multi-channel mode each video
+            # channel has its own audio input setting. Which one the deck obeys there is not confirmed,
+            # so this is shown only and never alerts.
+            digit = re.search(r"\d+", txt("eParamID_AudioChannels"))
+            src = txt("eParamID_AudioInSelect")
+            if txt("eParamID_EncodeChannels").lower().startswith("multi"):
+                per = [txt("eParamID_AudioInSelectCh%d" % n) for n in range(1, count + 1)]
+                if all(per):
+                    src = per[0] if len(set(per)) == 1 else ", ".join("Ch%d %s" % (n + 1, x) for n, x in enumerate(per))
+            ach, ain = (digit.group(0) + " ch" if digit else ""), src
+            audio_line = ", ".join(x for x in (ach, ain) if x)
 
         model = "GO" if slots else "Ultra"
         sig = "%s|%s|%s" % (model, norm_format(fmt) if fmt else "", codec)
         self.cmp = None
         if self.online and cfg.get("compare", True):
             self.cmp = {"model": model, "sig": sig, "format": norm_format(fmt) if fmt else "",
-                        "codec": enc if codec_sure else "", "file": ftype}
+                        "codec": enc if codec_sure else "", "file": ftype, "ach": ach, "ain": ain,
+                        "mode": "" if slots else txt("eParamID_EncodeChannels")}
             alerts.extend(self.mismatch)
+        audio_note = "; ".join(self.audio_notes) if self.cmp else ""
+        # The short line on the tile: format, codec and audio in a few words each. A part is marked odd when
+        # this deck differs from most. The full wording stays in the tile detail view.
+        odd = {a["key"] for a in self.mismatch} if self.cmp else set()
+        short_fmt = norm_format(fmt) if fmt else ""
+        if not slots and fmt and txt("eParamID_EncodeChannels").lower().startswith("multi"):
+            short_fmt = "%s x%d" % (norm_format(fmt.rsplit(",", 1)[0]), count)
+        if slots:
+            short_codec = " ".join(x for x in (ftype, parts[0]) if x)
+            short_audio = ("Audio " + audio_line) if audio_line else ""
+        else:
+            short_codec = re.sub(r"ProRes 422 \((\w+)\)", r"ProRes \1", enc)
+            short_audio = " ".join(x for x in (ach.replace(" ", ""), re.sub(r"\s*\(.*?\)", "", ain)) if x)
+        spec = [{"text": t, "odd": o, "what": w} for t, o, w in (
+            (short_fmt, "mis-format" in odd, "Format"),
+            (short_codec, bool(odd & {"mis-codec", "mis-file"}), "Codec"),
+            (short_audio, bool(self.cmp and self.audio_odd), "Audio")) if t]
 
         # will the free space last the planned record length?
         fit, fit_ok = "", None
@@ -1134,6 +1232,7 @@ class Deck:
                    "ignored": p in ignore} for p in extras
                   if extras[p]["kind"] not in ("cfg", "audio") and p in values]
         level = "crit" if any(a["level"] == "crit" for a in alerts) else ("warn" if alerts else "ok")
+        alerts = [dict(a, short=short_alert(a)) for a in alerts]
         return {
             "id": cfg["id"], "name": cfg["name"], "host": cfg["host"], "expect": cfg.get("expect", True),
             "online": self.online, "state": state if self.online else "", "recording": bool(recording and self.online),
@@ -1146,6 +1245,10 @@ class Deck:
             "tc_check": cfg.get("tc_check", True),
             "format": fmt if self.online else "", "format_in": fmt_in if self.online else "",
             "codec": codec if self.online else "",
+            "audio_line": audio_line if self.online else "",
+            "audio_note": audio_note,
+            "spec": spec if self.online else [],
+            "lamps": lamps_for(alerts),
             "fit": fit, "fit_ok": fit_ok, "compare": cfg.get("compare", True),
             "sources": [{"id": q, "label": extras[q]["label"], "value": txt(q)} for q in extras
                         if extras[q]["kind"] == "cfg" and q in values] if self.online else [],
@@ -1266,8 +1369,24 @@ def compare_step():
         same = [d for d in decks if d.cmp["model"] == model]
         check(same, "codec", "Codec")
         check(same, "file", "File type")
+    # Audio: a quiet note on the tile, never a warning. A show can mean to record 16 channels on the
+    # program decks and 2 on the cameras, so a note is only made when most decks of that model agree.
+    notes = {id(d): [] for d in DECKS.values()}
+    for model in ("Ultra", "GO"):
+        same = [d for d in decks if d.cmp["model"] == model]
+        for field, label in (("ach", "Audio channels differ"), ("ain", "Audio input differs")):
+            # the input is worded differently in single and multi-channel mode, so compare like with like
+            for mode in ({d.cmp["mode"] for d in same} if field == "ain" else {None}):
+                vals = [(d, d.cmp[field]) for d in same if d.cmp.get(field) and mode in (None, d.cmp["mode"])]
+                counts = collections.Counter(v for _, v in vals).most_common()
+                if len(counts) > 1 and counts[0][1] > len(vals) / 2:
+                    for d, v in vals:
+                        if v != counts[0][0]:
+                            notes[id(d)].append("%s: %s here, %s on most decks" % (label, v, counts[0][0]))
     for d in DECKS.values():
         d.mismatch = out[id(d)]
+        d.audio_notes = notes[id(d)]
+        d.audio_odd = bool(notes[id(d)])
 
 
 def preflight():
@@ -1294,6 +1413,8 @@ def preflight():
                 notes.append("%d alarm%s hidden on this tile" % (sn["hidden"], "" if sn["hidden"] == 1 else "s"))
             if not sn["compare"]:
                 notes.append("Not compared with the other decks")
+            if sn.get("audio_note"):
+                notes.append(sn["audio_note"])
         out.append({"name": sn["name"], "fails": fails, "notes": notes})
     return {"decks": out, "plan": hm(plan * 60) if plan else ""}
 
@@ -1564,6 +1685,10 @@ class Handler(BaseHTTPRequestHandler):
                     d["tc_check"] = bool(body["tc_check"])
                 if "compare" in body:
                     d["compare"] = bool(body["compare"])
+                new_name = " ".join(str(body.get("name", "")).split())[:60]
+                if new_name and new_name != d["name"]:
+                    log(new_name, "info", "Renamed from %s" % d["name"])
+                    d["name"] = new_name
                 deck = DECKS.get(d["id"])
                 if body.get("dismiss") and deck:
                     with deck.lock:
@@ -1624,6 +1749,7 @@ button.quiet{background:none}
 input[type=checkbox]{accent-color:var(--text)}
 header{position:sticky;top:0;z-index:5;background:var(--bg);border-bottom:1px solid var(--line);padding:12px;display:flex;flex-wrap:wrap;gap:8px;align-items:center}
 #counts{flex:1 1 180px;font-size:1.2rem;font-weight:700;letter-spacing:-.02em;min-width:0}
+#mlamp{display:none}
 #counts small{display:block;color:var(--dim);font-weight:400;font-size:.875rem;letter-spacing:0}
 #banner{display:none;margin:12px 12px 0;padding:12px 14px;border-radius:6px;background:var(--red);color:#fff;font-weight:700;font-size:1.05rem;align-items:center;gap:12px;justify-content:space-between}
 #banner.show{display:flex}
@@ -1632,7 +1758,8 @@ header{position:sticky;top:0;z-index:5;background:var(--bg);border-bottom:1px so
 #wall{display:grid;grid-template-columns:repeat(auto-fill,minmax(158px,1fr));gap:10px;padding:12px}
 .deck{background:var(--box);border:2px solid var(--line);border-radius:6px;display:flex;flex-direction:column;min-height:132px;cursor:pointer;text-align:left;padding:0;overflow:hidden}
 .deck .body{padding:10px 11px 7px;flex:1;display:flex;flex-direction:column;gap:5px;min-width:0}
-.state{display:flex;align-items:center;gap:7px;font-weight:700}
+.state{display:flex;align-items:center;gap:7px;font-weight:700;padding:9px 11px 0}
+.lamps,.screw,.tcseg,.spec,.whys{display:none}
 .dot{width:10px;height:10px;border-radius:50%;background:var(--dim);flex:none}
 .rec .dot{background:var(--red)}
 .tc{font-size:1.25rem;font-weight:600;letter-spacing:-.01em;font-variant-numeric:tabular-nums}
@@ -1648,6 +1775,7 @@ header{position:sticky;top:0;z-index:5;background:var(--bg);border-bottom:1px so
 /* the name strip carries the deck's alert colour */
 .umd{background:var(--box2);border-top:1px solid var(--line);padding:7px 11px;font-weight:700;display:flex;justify-content:space-between;align-items:flex-end;gap:8px}
 .umd span:first-child{overflow-wrap:anywhere;line-height:1.2}
+.umd :is(b,i){font:inherit}
 .umd span:last-child{color:var(--dim);font-weight:400;font-size:.8rem;font-variant-numeric:tabular-nums;white-space:nowrap}
 .deck.warn{border-color:var(--amber)} .deck.warn .umd{background:var(--amber);border-color:var(--amber);color:var(--amber-ink)} .deck.warn .umd span:last-child{color:var(--amber-ink)}
 .deck.crit{border-color:var(--red);background:var(--red-bg)} .deck.crit .umd{background:var(--red);border-color:var(--red);color:#fff} .deck.crit .umd span:last-child{color:#fff}
@@ -1663,15 +1791,29 @@ h2{font-size:1.05rem;margin:18px 0 6px;letter-spacing:-.01em}
 #log time{color:var(--dim);flex:none;font-variant-numeric:tabular-nums}
 #log .crit{color:var(--red-text)} #log .warn{color:var(--amber-text)} #log .ok{color:var(--green)}
 #ver{color:var(--dim);font-size:.8rem;padding:0 12px 24px}
-dialog{background:var(--bg);color:var(--text);border:1px solid var(--line);border-radius:6px;width:min(560px,94vw);max-height:88vh;padding:18px}
+dialog{background:var(--bg);color:var(--text);border:1px solid var(--line);border-radius:6px;width:min(500px,94vw);max-height:88vh;padding:14px 16px;font-size:.92rem}
+dialog button{min-height:36px;padding:6px 12px}
+dialog h2{font-size:.95rem;margin:14px 0 4px}
+dialog details{border-top:1px solid var(--line);margin-top:10px;padding-top:2px}
+dialog summary{cursor:pointer;font-weight:700;padding:7px 0}
+.lbl{display:block;color:var(--dim);font-size:.85rem;margin:10px 0 3px}
+.hint{font-size:.82rem !important;margin:4px 0 6px !important}
+.kv{padding:5px 0;border-top:1px solid var(--line)} .kv small{display:block;color:var(--dim)}
+.readout{margin:0 0 8px} .readout div{font-weight:700;padding:2px 0} .readout .crit{color:var(--red-text)} .readout .warn{color:var(--amber-text)}
+.full b{color:var(--text)}
+dialog input[type=text],#range{background:var(--field);color:var(--text);border:1px solid var(--line);border-radius:6px;padding:8px 10px;font-size:16px;width:100%}
 dialog::backdrop{background:rgba(14,12,11,.6)}
-dialog h3{margin:0 0 8px;font-size:1.25rem;letter-spacing:-.02em}
-dialog p{color:var(--dim);margin:6px 0 10px;font-size:.95rem}
-textarea,input[type=number]{width:100%;background:var(--field);color:var(--text);border:1px solid var(--line);border-radius:6px;padding:10px;font-family:var(--mono);font-size:16px}
-textarea{min-height:240px}
+dialog h3{margin:0 0 8px;font-size:1.1rem;letter-spacing:-.02em}
+dialog p{color:var(--dim);margin:6px 0 8px;font-size:.9rem}
+.drow{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,10.5rem) auto;gap:6px;margin-bottom:6px}
+.drow button{padding:9px 12px}
+textarea,input[type=number],.drow input,#nm{width:100%;background:var(--field);color:var(--text);border:1px solid var(--line);border-radius:6px;padding:10px;font-family:var(--mono);font-size:16px}
+textarea{min-height:170px}
+dialog input[type=number],dialog textarea{padding:8px 10px}
 .row{display:flex;gap:8px;justify-content:flex-end;margin-top:12px;flex-wrap:wrap}
 .err{color:var(--red-text);font-weight:600;margin-top:8px}
-label.chk{display:flex;gap:10px;align-items:flex-start;padding:9px 0;border-top:1px solid var(--line);line-height:1.3}
+label.chk{display:flex;gap:10px;align-items:flex-start;padding:7px 0;border-top:1px solid var(--line);line-height:1.3}
+label.chk small{font-size:.8rem}
 label.chk input{width:20px;height:20px;flex:none;margin-top:1px}
 label.chk small{display:block;color:var(--dim)}
 #cols{display:none}
@@ -1679,44 +1821,135 @@ label.chk small{display:block;color:var(--dim)}
 small.pid{font-family:var(--mono);font-size:.72rem;overflow-wrap:anywhere}
 select{font:inherit;color:inherit;background:var(--field);border:1px solid var(--line);border-radius:6px;padding:9px;width:100%}
 
-/* ---------- look: Multiviewer. Black, square, labels under each tile like a multiviewer's UMDs ---------- */
-html[data-look=multiview]{color-scheme:dark;
-  --bg:#000; --text:#f2f2f2; --dim:#9a9a9a; --box:#0c0c0c; --box2:#1c1c1c; --line:#3c3c3c; --field:#0c0c0c;
-  --red:#e10600; --red-text:#ff6b66; --red-bg:#2a0000; --red-flash:#5c0000;
-  --amber:#ffc400; --amber-ink:#000; --amber-text:#ffc400; --green:#00c853;
-  --sans:"Avenir Next Condensed","Roboto Condensed","Arial Narrow","Helvetica Neue",Arial,sans-serif}
-[data-look=multiview] :is(button,.deck,dialog,#banner,#link,textarea,input,select,.bar){border-radius:0}
-[data-look=multiview] #wall{gap:3px;padding:6px}
-[data-look=multiview] .umd{justify-content:center;text-align:center;text-transform:uppercase;letter-spacing:.04em}
-[data-look=multiview] .umd span:last-child{display:none}
-[data-look=multiview] .tc{font-family:var(--mono);font-size:1.35rem;font-weight:500}
-[data-look=multiview] .state{font-size:.8rem;letter-spacing:.08em;text-transform:uppercase;color:var(--dim)}
-[data-look=multiview] .dot{display:none}
-[data-look=multiview] .state.rec{align-self:flex-start;background:var(--red);color:#fff;padding:1px 8px}
-[data-look=multiview] button{text-transform:uppercase;letter-spacing:.05em;font-size:.85rem}
-[data-look=multiview] .bar{height:4px}
-
-/* ---------- look: Rack. Faceplates, an amber timecode window, and board tape for the names ---------- */
+/* ---------- look: Rack. Faceplates: a tally bar on top, an amber timecode window, alarm lamps, and board tape for the name ---------- */
 html[data-look=rack]{color-scheme:dark;
-  --bg:#232527; --text:#e9e6df; --dim:#a3a097; --box:#35383b; --box2:#f3f0e6; --line:#131415; --field:#17181a;
-  --red:#e5351f; --red-text:#ff8a78; --red-bg:#4a2320; --red-flash:#70302a;
-  --amber:#ffb000; --amber-ink:#1d1400; --amber-text:#ffb000; --green:#46d160;
-  --sans:"Avenir Next Condensed","Roboto Condensed","Arial Narrow","Helvetica Neue",Arial,sans-serif}
+  --bg:#1b1c1e; --text:#e9e6df; --dim:#aaa79e; --box:#35383b; --box2:#f3f0e6; --line:#101112; --field:#17181a;
+  --red:#e5351f; --red-text:#ff9d8d; --red-bg:#4a2320; --red-flash:#7a2f28;
+  --amber:#ffb000; --amber-ink:#1d1400; --amber-text:#ffc040; --green:#46d160;
+  --cond:"Avenir Next Condensed","Roboto Condensed","Arial Narrow","Helvetica Neue",Arial,sans-serif}
 [data-look=rack] :is(button,.deck,dialog,#banner,#link,textarea,input,select){border-radius:3px}
-[data-look=rack] button{background:linear-gradient(#474a4e,#34373a);box-shadow:inset 0 1px 0 rgba(255,255,255,.1);text-transform:uppercase;letter-spacing:.06em;font-size:.82rem}
+[data-look=rack] button{background:linear-gradient(#474a4e,#34373a);box-shadow:inset 0 1px 0 rgba(255,255,255,.1);font-family:var(--cond);text-transform:uppercase;letter-spacing:.06em;font-size:.82rem}
 [data-look=rack] button.on{background:var(--red)}
-[data-look=rack] #banner button{background:#fff}
-[data-look=rack] .deck{border-width:1px;background:linear-gradient(#3c3f43,#2e3033);box-shadow:inset 0 1px 0 rgba(255,255,255,.08)}
-[data-look=rack] .deck.crit{background:var(--red-bg)}
-[data-look=rack] .tc{font-family:var(--mono);font-weight:500;letter-spacing:.04em;color:#ffb000;background:#0b0b0a;border:1px solid #000;border-radius:2px;padding:4px 8px;box-shadow:inset 0 0 6px #000}
-[data-look=rack] .state{text-transform:uppercase;font-size:.78rem;letter-spacing:.1em;color:var(--dim)}
-[data-look=rack] .state.rec{color:var(--text)}
-[data-look=rack] .dot{width:12px;height:12px;background:#4a1512;border:1px solid #000}
-[data-look=rack] .rec .dot{background:#ff3b22;box-shadow:0 0 8px #ff3b22}
+/* the alert banner is an annunciator: a flashing lamp, a red readout, and a lit button to acknowledge */
+[data-look=rack] #banner{margin:10px 12px 0;padding:8px 10px;gap:10px;border-radius:2px;border:1px solid #0c0d0e;color:inherit;font-weight:400;
+  background:repeating-linear-gradient(0deg,rgba(255,255,255,.022) 0 1px,transparent 1px 3px),linear-gradient(#3d4044,#2b2d30);box-shadow:inset 0 1px 0 rgba(255,255,255,.13),0 2px 0 #0a0a0b}
+[data-look=rack] #banner::before{content:"";flex:none;width:18px;height:18px;border-radius:50%;border:2px solid #000;background:var(--red);box-shadow:0 0 12px var(--red);animation:lamp 1s steps(2,jump-none) infinite}
+[data-look=rack] #bmsg{flex:1;min-width:0;font-family:var(--mono);font-size:1rem;letter-spacing:.06em;text-transform:uppercase;color:#ff6a52;text-shadow:0 0 7px rgba(255,70,40,.6);
+  background:#0b0807;border:1px solid #000;border-radius:2px;padding:8px 12px;box-shadow:inset 0 0 8px #000}
+[data-look=rack] #banner button{background:linear-gradient(#ff5d47,#c22a17);color:#fff;border:1px solid #000;font-weight:700;box-shadow:inset 0 1px 0 rgba(255,255,255,.4),0 0 10px rgba(255,70,40,.45)}
+[data-look=rack] #link{margin:10px 12px 0;border:1px solid #000;border-radius:2px;background:#0b0807;color:var(--amber);font-family:var(--mono);font-weight:400;letter-spacing:.05em;text-transform:uppercase;text-shadow:0 0 7px rgba(255,170,0,.5);box-shadow:inset 0 0 8px #000}
+/* pop up windows are panels: a plate across the top held by two screws, recessed fields, toggle switches */
+[data-look=rack] dialog{border:1px solid #000;border-radius:3px;padding:0 16px 14px;
+  background:repeating-linear-gradient(0deg,rgba(255,255,255,.02) 0 1px,transparent 1px 3px),linear-gradient(#3a3d41,#2a2c2f);box-shadow:inset 0 1px 0 rgba(255,255,255,.13),0 24px 70px rgba(0,0,0,.75)}
+[data-look=rack] dialog::backdrop{background:rgba(8,8,9,.72)}
+[data-look=rack] dialog h3{position:sticky;top:0;z-index:2;margin:0 -16px 12px;padding:9px 34px;background:#1f2123;border-bottom:1px solid #000;font-family:var(--cond);font-size:.84rem;font-weight:600;letter-spacing:.18em;text-transform:uppercase;color:#c3c5c8;
+  background-image:radial-gradient(circle at 14px 50%,#b9bcc0 0 1.5px,#5c5f63 2px 4px,transparent 4.6px),radial-gradient(circle at calc(100% - 14px) 50%,#b9bcc0 0 1.5px,#5c5f63 2px 4px,transparent 4.6px)}
+[data-look=rack] dialog h2,[data-look=rack] dialog summary,[data-look=rack] .lbl{font-family:var(--cond);text-transform:uppercase;letter-spacing:.13em;font-size:.74rem;font-weight:600;color:#9a9c9f}
+[data-look=rack] dialog summary{color:#c3c5c8;padding:8px 10px;margin:0 -2px;background:#232527;border:1px solid #000;border-radius:2px;box-shadow:inset 0 1px 0 rgba(255,255,255,.07)}
+[data-look=rack] dialog summary::marker{color:var(--amber)}
+[data-look=rack] dialog details{border-top:0;margin-top:8px;padding-top:0}
+[data-look=rack] dialog details[open]{padding-bottom:6px}
+[data-look=rack] dialog :is(input[type=text],input[type=number],textarea,select){background:#0b0b0a;border:1px solid #000;border-radius:2px;color:var(--text);box-shadow:inset 0 2px 5px #000,0 1px 0 rgba(255,255,255,.06)}
+[data-look=rack] dialog :is(input,textarea,select):focus-visible{outline:2px solid var(--amber);outline-offset:1px}
+[data-look=rack] dialog :is(label.chk,.kv){border-top-color:rgba(0,0,0,.45)}
+[data-look=rack] #nm{font-family:"Marker Felt","Segoe Print","Bradley Hand","Comic Sans MS",casual,cursive;font-weight:700;font-size:1.05rem;color:#17161a;background:linear-gradient(175deg,#f6f2e6,#e6e1d2);border:0;box-shadow:0 1px 2px rgba(0,0,0,.6);transform:rotate(-.6deg);max-width:22rem}
+[data-look=rack] .stat{font-family:var(--cond);text-transform:uppercase;letter-spacing:.1em;font-size:.8rem;margin:10px 0 8px}
+[data-look=rack] .readout{background:#0b0807;border:1px solid #000;border-radius:2px;padding:7px 10px;box-shadow:inset 0 0 8px #000;font-family:var(--mono);font-size:.84rem}
+[data-look=rack] .readout div{font-weight:400}
+[data-look=rack] .readout .crit{color:#ff6a52;text-shadow:0 0 7px rgba(255,70,40,.55)}
+[data-look=rack] .readout .warn{color:var(--amber);text-shadow:0 0 7px rgba(255,170,0,.45)}
+/* a tick box is a small toggle switch that lights amber when on */
+[data-look=rack] label.chk input{appearance:none;-webkit-appearance:none;flex:none;width:34px;height:18px;margin-top:1px;border-radius:9px;background:#0b0b0a;border:1px solid #000;box-shadow:inset 0 1px 3px #000;position:relative;cursor:pointer}
+[data-look=rack] label.chk input::after{content:"";position:absolute;top:1px;left:1px;width:14px;height:14px;border-radius:50%;background:radial-gradient(circle at 35% 30%,#c9ccd0,#6a6d71 65%,#3a3c3f);transition:left .12s}
+[data-look=rack] label.chk input:checked{background:#5a3d00;box-shadow:inset 0 0 6px rgba(255,176,0,.9)}
+[data-look=rack] label.chk input:checked::after{left:17px}
+[data-look=rack] label.chk input:disabled{opacity:.45;cursor:default}
+@media (prefers-reduced-motion:reduce){[data-look=rack] label.chk input::after{transition:none}}
+/* recent events come out of a log printer: paper with a torn edge, and a highlighter over what matters */
+[data-look=rack] section h2,[data-look=rack] section a,[data-look=rack] #ver{font-family:var(--cond);text-transform:uppercase;letter-spacing:.16em;font-size:.76rem;font-weight:600;color:#85878a}
+[data-look=rack] section h2{margin:20px 0 0;padding:5px 10px;max-width:760px;background:#101112;border:1px solid #000;border-radius:2px 2px 0 0;box-shadow:inset 0 2px 5px #000,0 1px 0 rgba(255,255,255,.07)}
+[data-look=rack] #log{max-width:748px;margin:0 6px;padding:8px 14px 16px;background:repeating-linear-gradient(90deg,rgba(0,0,0,.025) 0 1px,transparent 1px 5px),linear-gradient(#f6f2e7,#ece7d8);
+  color:#1c1b1e;font-family:var(--mono);font-size:.8rem;line-height:1.45;filter:drop-shadow(0 2px 2px rgba(0,0,0,.5));
+  -webkit-mask:conic-gradient(from -45deg at bottom,#0000,#000 1deg 89deg,#0000 90deg) 50%/9px 100%;mask:conic-gradient(from -45deg at bottom,#0000,#000 1deg 89deg,#0000 90deg) 50%/9px 100%}
+[data-look=rack] #log div{border-top:1px dashed rgba(0,0,0,.13);padding:3px 0}
+[data-look=rack] #log div:first-child{border-top:0}
+[data-look=rack] #log time{color:#6d685c}
+[data-look=rack] #log :is(.crit,.warn,.ok){color:inherit}
+[data-look=rack] #log :is(.crit,.warn) span{padding:0 4px;margin-left:-4px;border-radius:2px 5px 3px 6px}
+[data-look=rack] #log .warn span{background:linear-gradient(transparent 12%,rgba(255,214,0,.55) 12% 90%,transparent 90%)}
+[data-look=rack] #log .crit span{background:linear-gradient(transparent 12%,rgba(255,92,70,.5) 12% 90%,transparent 90%)}
+[data-look=rack] #log .ok b{color:#1c6a30}
+[data-look=rack] section p{margin:14px 0 0 !important}
+/* the master panel across the top */
+[data-look=rack] header{background:linear-gradient(#3a3d41,#2a2c2f);border-bottom:2px solid #000;box-shadow:inset 0 1px 0 rgba(255,255,255,.08);padding:10px 12px;gap:10px}
+[data-look=rack] #mlamp{display:block;flex:none;width:22px;height:22px;border-radius:50%;border:2px solid #000;background:#2a2c2f}
+[data-look=rack][data-master=ok] #mlamp{background:var(--green);box-shadow:0 0 10px var(--green)}
+[data-look=rack][data-master=warn] #mlamp{background:var(--amber);box-shadow:0 0 10px var(--amber)}
+[data-look=rack][data-master=crit] #mlamp{background:var(--red);box-shadow:0 0 12px var(--red);animation:lamp 1s steps(2,jump-none) infinite}
+@keyframes lamp{50%{background:#5a1712;box-shadow:none}}
+[data-look=rack] #counts{font-family:var(--mono);font-weight:500;font-size:1.15rem;letter-spacing:.06em;text-transform:uppercase;color:var(--amber);background:#0b0b0a;border:1px solid #000;border-radius:2px;padding:6px 12px;box-shadow:inset 0 0 6px #000}
+[data-look=rack] #counts small{font-family:var(--sans);text-transform:none;letter-spacing:0;font-size:.8rem;color:var(--dim)}
+/* a faceplate: brushed metal, a strip across the top held by two screws */
+[data-look=rack] #wall{grid-template-columns:repeat(auto-fill,minmax(168px,1fr));gap:9px}
+[data-look=rack] .deck{border:1px solid #0c0d0e;border-radius:2px;font-family:var(--sans);text-transform:none;letter-spacing:0;font-size:1rem;overflow:visible;
+  background:repeating-linear-gradient(0deg,rgba(255,255,255,.022) 0 1px,transparent 1px 3px),linear-gradient(#3d4044,#2b2d30);
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.13),inset 0 -1px 0 rgba(0,0,0,.5),0 2px 0 #0a0a0b}
+[data-look=rack] .deck .body{padding:8px 9px 5px;gap:4px}
+[data-look=rack] .state{justify-content:space-between;font-family:var(--cond);text-transform:uppercase;font-size:.8rem;font-weight:600;letter-spacing:.2em;color:#8d8f93;
+  background:#1f2123;border-bottom:1px solid #000;padding:3px 5px;border-radius:1px 1px 0 0}
+[data-look=rack] .state.rec{background:var(--red);color:#fff;font-weight:800;box-shadow:inset 0 -6px 8px -6px rgba(0,0,0,.45)}
+[data-look=rack] .dot{display:none}
+[data-look=rack] .screw{display:block;flex:none;width:9px;height:9px;border-radius:50%;background:radial-gradient(circle at 35% 30%,#b9bcc0,#5c5f63 60%,#2c2e30);box-shadow:0 0 0 1px rgba(0,0,0,.6);position:relative;transform:rotate(var(--s1))}
+[data-look=rack] .screw:last-child{transform:rotate(var(--s2))}
+[data-look=rack] .screw::after{content:"";position:absolute;left:1px;right:1px;top:3.75px;height:1.5px;background:#17181a}
+/* the timecode window: seven segment digits behind smoked glass */
+[data-look=rack] .tc{order:1;background:#090807;border:1px solid #000;border-radius:2px;padding:6px 8px 5px;box-shadow:inset 0 2px 7px #000,0 1px 0 rgba(255,255,255,.07);line-height:0}
+[data-look=rack] .tc span{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+[data-look=rack] .tcseg{display:block;width:100%;max-width:230px;margin:0 auto;height:auto;transform:skewX(-5deg);filter:drop-shadow(0 0 2.5px rgba(255,160,0,.55))}
+[data-look=rack] .tcseg polygon{fill:#1d1404}
+[data-look=rack] .tcseg .on{fill:#ffb21a}
+/* a warning is a few words on the tile. The full sentence is in the view you get by choosing the tile */
+[data-look=rack] .why{display:none}
+[data-look=rack] .whys{order:2;display:flex;flex-direction:column;gap:1px;font-family:var(--cond);font-size:.86rem;font-weight:700;letter-spacing:.07em;text-transform:uppercase;line-height:1.2}
+[data-look=rack] .whys .warn{color:var(--amber)} [data-look=rack] .whys .crit{color:#fff}
+[data-look=rack] .deck:not(.crit) .whys .crit{color:var(--red-text)}
+[data-look=rack] .whys .more{color:var(--dim);font-weight:400;text-transform:none;letter-spacing:0;font-family:var(--sans);font-size:.74rem}
+/* one short line for format, codec and audio. A part that differs from most decks is amber */
+[data-look=rack] .spec{order:3;display:flex;flex-wrap:wrap;gap:1px 9px;font-size:.82rem;font-weight:600;color:var(--text);font-variant-numeric:tabular-nums}
+[data-look=rack] .spec span{white-space:nowrap}
+[data-look=rack] .spec .odd{color:var(--amber)}
+[data-look=rack] .fmtbox{order:3}
+[data-look=rack] .fmtbox>:not(.fin),[data-look=rack] .note.aud,[data-look=rack] .clip{display:none}
+[data-look=rack] .codec,[data-look=rack] .clip{font-size:.78rem;color:var(--dim)}
+[data-look=rack] .clip{order:4}
+[data-look=rack] .media{order:5;font-size:.78rem}
+[data-look=rack] .note{order:6;font-size:.74rem;color:#8f8c84}
 [data-look=rack] .bar{height:8px;border-radius:1px;background:#0b0b0a;border:1px solid #000}
 [data-look=rack] .bar i{background-image:repeating-linear-gradient(90deg,transparent 0 6px,#0b0b0a 6px 8px)}
-[data-look=rack] .umd{color:#141414;text-transform:uppercase;letter-spacing:.03em;font-weight:800;border-top-color:#000}
-[data-look=rack] .umd span:last-child{color:#555}
+/* alarm lamps: round LEDs in a bezel, with the label printed on the metal underneath */
+[data-look=rack] .lamps{order:9;display:flex;gap:9px;margin-top:auto;padding:6px 1px 0}
+[data-look=rack] .lamps span{display:flex;flex-direction:column;align-items:center;gap:2px;font-family:var(--cond);font-size:.62rem;font-weight:600;letter-spacing:.1em;color:#8b8d90}
+[data-look=rack] .lamps i{width:8px;height:8px;border-radius:50%;background:radial-gradient(circle at 35% 30%,#4a4034,#1c1814);box-shadow:0 0 0 1.5px #0a0a0a,0 1px 0 2px rgba(255,255,255,.08)}
+[data-look=rack] .lamps .warn{color:var(--amber)} [data-look=rack] .lamps .crit{color:#fff}
+[data-look=rack] .lamps .warn i{background:radial-gradient(circle at 35% 30%,#fff3c4,#ffb000 55%,#a86a00);box-shadow:0 0 0 1.5px #0a0a0a,0 0 8px 1px var(--amber)}
+[data-look=rack] .lamps .crit i{background:radial-gradient(circle at 35% 30%,#ffd9d2,#ff3a22 55%,#8f1608);box-shadow:0 0 0 1.5px #0a0a0a,0 0 9px 2px #ff3a22}
+/* the name: a torn strip of white board tape, written on in marker, stuck on a little crooked */
+[data-look=rack] .deck .umd{background:none;border:0;padding:5px 7px 8px;align-items:flex-end;gap:6px;color:inherit}
+[data-look=rack] .deck .umd span:first-child{font-family:"Marker Felt","Segoe Print","Bradley Hand","Comic Sans MS",casual,cursive;font-weight:700;font-size:1.04rem;line-height:1.16;text-transform:none;color:#17161a;
+  background:repeating-linear-gradient(90deg,rgba(0,0,0,.03) 0 1px,transparent 1px 4px),linear-gradient(175deg,var(--tape,#f6f2e6),#e6e1d2);padding:4px var(--pad,13px) 5px 11px;max-width:100%;overflow-wrap:normal;
+  margin-bottom:var(--lift,0);transform:rotate(var(--tilt,0deg));transform-origin:left center;filter:drop-shadow(0 1px 1px rgba(0,0,0,.55));clip-path:var(--tear)}
+[data-look=rack] .deck .umd span:first-child{cursor:text}
+#tapeEdit{position:absolute;z-index:4;font:700 1.04rem/1.16 "Marker Felt","Segoe Print","Bradley Hand","Comic Sans MS",casual,cursive;color:#17161a;background:#f6f2e6;
+  border:0;border-radius:1px;padding:4px 10px;outline:2px solid var(--amber);outline-offset:1px;box-shadow:0 2px 6px rgba(0,0,0,.6)}
+[data-look=rack] .umd b{display:inline-block;white-space:nowrap;font-weight:inherit}
+[data-look=rack] .umd i{display:inline-block;font-style:normal;margin-right:var(--k);opacity:var(--o);transform:translateY(var(--y)) rotate(var(--r)) scale(var(--z))}
+[data-look=rack] .deck .umd span:last-child{font-family:var(--mono);font-size:.62rem;color:#77797c;font-weight:400;padding-bottom:2px}
+[data-look=rack] .deck.warn{border-color:var(--amber);box-shadow:inset 0 0 0 1px var(--amber),0 2px 0 #0a0a0b}
+[data-look=rack] .deck.crit{border-color:var(--red);box-shadow:inset 0 0 0 1px var(--red),0 2px 0 #0a0a0b;
+  background:repeating-linear-gradient(0deg,rgba(255,255,255,.022) 0 1px,transparent 1px 3px),linear-gradient(#5a2520,#431b17)}
+[data-look=rack] .deck.crit.fresh{animation:rackflash 1s steps(2,jump-none) infinite}
+@keyframes rackflash{50%{background:linear-gradient(#8a3027,#6a241d)}}
+@media (prefers-reduced-motion:reduce){[data-look=rack] .deck.crit.fresh,[data-look=rack][data-master=crit] #mlamp{animation:none}}
 
 /* ---------- look: Table. One row per deck, no tiles ---------- */
 html[data-look=table]{--bg:#fff; --text:#111; --dim:#666; --box:#f3f3f3; --line:#dcdcdc; --field:#fff;
@@ -1733,7 +1966,7 @@ html[data-look=table]{--bg:#fff; --text:#111; --dim:#666; --box:#f3f3f3; --line:
 [data-look=table] .deck .umd{color:inherit}
 [data-look=table] .umd span:first-child{grid-column:1;grid-row:1;font-weight:600}
 [data-look=table] .deck .umd span:last-child{grid-column:1;grid-row:2;color:var(--dim)}
-[data-look=table] .state{grid-column:2;grid-row:1}
+[data-look=table] .state{grid-column:2;grid-row:1;padding:0}
 [data-look=table] .tc{grid-column:3;grid-row:1;font-size:1rem}
 [data-look=table] .fmtbox{grid-column:4;grid-row:1/span 2}
 [data-look=table] .clip{grid-column:5;grid-row:1}
@@ -1756,6 +1989,7 @@ html[data-look=table]{--bg:#fff; --text:#111; --dim:#666; --box:#f3f3f3; --line:
 }
 </style></head><body>
 <header>
+  <span id="mlamp" aria-hidden="true"></span>
   <div id="counts">Connecting…</div>
   <button id="arm" aria-pressed="false">Arm</button>
   <button id="snd" aria-pressed="false">Sound off</button>
@@ -1771,28 +2005,37 @@ html[data-look=table]{--bg:#fff; --text:#111; --dim:#666; --box:#f3f3f3; --line:
 <p style="margin:12px 0 0"><a href="/report" style="color:var(--text)">Show report: every record and alert, by day</a></p></section>
 <div id="ver"></div>
 
-<dialog id="dlgDecks"><h3>Decks and settings</h3>
-  <p>One deck per line: name, then IP address. Tiles appear in this order.</p>
+<dialog id="dlgDecks"><h3>Decks</h3>
+  <p id="rowsHelp" class="hint">Name and IP address. Tiles appear in this order.</p>
+  <div id="rows"></div>
+  <div class="row" id="rowsBtns" style="justify-content:flex-start;margin-top:4px"><button id="addRow" type="button">Add deck</button><button id="asText" type="button" class="quiet">Paste a list instead</button></div>
+  <div id="txtBox" hidden><p>One deck per line: name, then a comma, then the IP address.</p>
   <textarea id="txt" spellcheck="false" placeholder="Ultra 1, 192.168.10.101&#10;Ultra 2, 192.168.10.102&#10;GO A, 192.168.10.121"></textarea>
+  <div class="row" style="justify-content:flex-start"><button id="asRows" type="button" class="quiet">Back to the list</button></div></div>
   <div class="row" style="justify-content:flex-start;align-items:center;margin-top:8px">
     <button id="find">Find Ki Pros on this network</button>
-    <input id="range" type="text" inputmode="decimal" placeholder="192.168.1" aria-label="Network to search, first three numbers" style="flex:1;min-width:8rem;background:var(--field);color:var(--text);border:1px solid var(--line);border-radius:6px;padding:10px;font-size:16px">
+    <input id="range" type="text" inputmode="decimal" placeholder="192.168.1" aria-label="Network to search, first three numbers" style="flex:1;min-width:8rem">
   </div>
   <div id="found"></div>
-  <p style="margin-top:16px">Warn when media drops to this percent left:</p>
+  <details><summary>Warnings and show length</summary>
+  <label class="lbl" for="warn">Warn when media is down to this percent</label>
   <input id="warn" type="number" min="1" max="90" inputmode="numeric">
-  <p style="margin-top:12px">Warn when a drive has this many minutes of recording left (0 turns this off):</p>
+  <label class="lbl" for="warnmin">Warn when a drive has this many minutes left (0 is off)</label>
   <input id="warnmin" type="number" min="0" max="600" inputmode="numeric">
-  <p style="margin-top:12px">Planned record length, as hours:minutes such as 3:00. Each deck then says whether its drives will last. Leave blank to turn this off:</p>
-  <input id="plan" type="text" placeholder="3:00" style="width:100%;background:var(--field);color:var(--text);border:1px solid var(--line);border-radius:6px;padding:10px;font-family:var(--mono);font-size:16px">
-  <label class="chk" style="margin-top:12px"><input type="checkbox" id="auto"><span>Arm automatically<small>Arms when the decks start recording and disarms when they all stop. A single deck that stops still alerts.</small></span></label>
-  <p style="margin-top:12px">Look, for everyone viewing:</p>
-  <select id="look"><option value="showpocket">Show Pocket</option><option value="multiview">Multiviewer</option><option value="rack">Rack</option><option value="table">Table</option></select>
-  <h2>Save deck readings, for testing</h2>
-  <p>Keeps a file on the monitor computer of everything the decks report, so the monitor can be tested later without them. It only reads. Each deck also gets one slow, complete read of all its settings, which waits while that deck is recording.</p>
+  <label class="lbl" for="plan">Planned record length, such as 3:00 (blank is off)</label>
+  <input id="plan" type="text" placeholder="3:00">
+  <label class="chk"><input type="checkbox" id="auto"><span>Arm automatically<small>Arms when the decks roll, disarms when they all stop.</small></span></label>
+  </details>
+  <details><summary>Look</summary>
+  <label class="lbl" for="look">For everyone viewing</label>
+  <select id="look"><option value="rack">Rack</option><option value="table">Table</option></select>
+  </details>
+  <details><summary>Save deck readings, for testing</summary>
+  <p class="hint">Keeps a file of everything the decks report, so the monitor can be tested later without them. It only reads.</p>
   <div class="row" style="justify-content:flex-start;margin-top:0"><button id="rec" type="button">Start saving</button></div>
-  <p id="recInfo" style="margin-top:8px"></p>
+  <p id="recInfo" class="hint"></p>
   <div id="recFiles"></div>
+  </details>
   <div class="err" id="err"></div>
   <div class="row"><button class="quiet" id="cancel">Cancel</button><button id="save">Save</button></div>
 </dialog>
@@ -1816,33 +2059,71 @@ async function post(path,body){
 }
 function critKeys(){const k=[];for(const d of S.decks)for(const a of d.alerts)if(a.level==='crit')k.push(d.id+'|'+a.key);return k;}
 
+// seven segment digits for the Rack look's timecode window, drawn so unlit segments still show faintly
+const SEG={'0':'abcdef','1':'bc','2':'abged','3':'abgcd','4':'fgbc','5':'afgcd','6':'afgedc','7':'abc','8':'abcdefg','9':'abcdfg'};
+const POLY={a:'2,1 8,1 7,2.2 3,2.2',b:'8.4,1.4 8.4,8.6 7.2,7.8 7.2,2.6',c:'8.4,9.4 8.4,16.6 7.2,15.4 7.2,10.2',d:'2,17 8,17 7,15.8 3,15.8',
+  e:'1.6,9.4 1.6,16.6 2.8,15.4 2.8,10.2',f:'1.6,1.4 1.6,8.6 2.8,7.8 2.8,2.6',g:'2.6,9 3.4,8.4 6.6,8.4 7.4,9 6.6,9.6 3.4,9.6'};
+function segs(tc){
+  let x=0,o='';
+  for(const ch of String(tc)){
+    if(SEG[ch]!==undefined){ o+=`<g transform="translate(${x})">`; for(const k in POLY) o+=`<polygon${SEG[ch].includes(k)?' class="on"':''} points="${POLY[k]}"/>`; o+='</g>'; x+=10; }
+    else { if(ch===':'||ch===';') o+=`<circle class="on" cx="${x+2}" cy="6" r=".9"/><circle class="on" cx="${x+2}" cy="12.2" r=".9"/>`; x+=4; }
+  }
+  return `<svg class="tcseg" viewBox="0 0 ${x} 18" aria-hidden="true">${o}</svg>`;
+}
+// each deck gets its own slightly different strip of tape and screws, the same every time for that deck
+function quirk(id){let h=7;for(const c of String(id))h=(h*31+c.charCodeAt(0))%9973;return h;}
+// A strip of tape written by hand: its own tear at each end, its own length, tilt and shade, and every letter
+// sitting a little differently. Seeded by the deck, so a deck's tape looks the same each time it is drawn.
+function tape(name,seed){
+  let h=seed*2654435761>>>0; const r=()=>{h=(h*1664525+1013904223)>>>0; return h/4294967296;};
+  const pts=[]; let y=0;
+  pts.push(`${(r()*3).toFixed(1)}% ${(r()*7).toFixed(1)}%`);
+  pts.push(`${(100-r()*3).toFixed(1)}% ${(r()*7).toFixed(1)}%`);
+  for(y=12+r()*10;y<92;y+=11+r()*14) pts.push(`${(100-r()*4.5).toFixed(1)}% ${y.toFixed(0)}%`);
+  pts.push(`${(100-r()*3).toFixed(1)}% ${(100-r()*6).toFixed(1)}%`);
+  pts.push(`${(r()*3).toFixed(1)}% ${(100-r()*6).toFixed(1)}%`);
+  for(y=88-r()*10;y>8;y-=11+r()*14) pts.push(`${(r()*4.5).toFixed(1)}% ${y.toFixed(0)}%`);
+  const shade=['#f7f3e8','#f1efe8','#f4ecd6','#efeadf'][Math.floor(r()*4)];
+  const style=`--tear:polygon(${pts.join(',')});--tilt:${(r()*5.6-2.8).toFixed(2)}deg;--tape:${shade};--pad:${(9+r()*16).toFixed(0)}px;--lift:${(r()*3).toFixed(1)}px`;
+  let slant=r()*6-3;                                  // the whole word leans one way, each letter wanders around that
+  const words=String(name).split(' ').map(w=>'<b>'+[...w].map(c=>`<i style="--y:${(r()*2.6-1.3).toFixed(2)}px;--r:${(slant+r()*7-3.5).toFixed(1)}deg;--z:${(.93+r()*.16).toFixed(2)};--k:${(r()*1.4-.5).toFixed(2)}px;--o:${(.84+r()*.16).toFixed(2)}">${esc(c)}</i>`).join('')+'</b>');
+  return `<span style="${style}">${words.join(' ')}</span>`;
+}
+const LAMPS=[['video','VID','Video and format'],['media','MED','Media and space'],['power','PWR','Power, fans and heat'],['tc','TC','Timecode'],['alarm','ALM','Other alarm']];
 function tile(d,fresh){
   const waiting=d.online===null;
   const state=waiting?'Checking…':(d.online?(d.state||'Online'):'Offline');
   const m=d.media, warn=S.media_warn_pct;
   const mcls=m==null?'':(m<=warn/3?'out':(m<=warn?'low':''));
   const why=d.alerts.map(a=>esc(a.msg)).join('<br>');
-  const fmt=(d.format||d.format_in||d.codec)?`<div class="fmtbox">${d.format?`<div class="fmt">${esc(d.format)}</div>`:''}${d.format_in?`<div class="codec">Input now ${esc(d.format_in)}</div>`:''}${d.codec?`<div class="codec">${esc(d.codec)}</div>`:''}</div>`:'';
+  const fmt=(d.format||d.format_in||d.codec||d.audio_line)?`<div class="fmtbox">${d.format?`<div class="fmt">${esc(d.format)}</div>`:''}${d.format_in?`<div class="codec fin">Input now ${esc(d.format_in)}</div>`:''}${d.codec?`<div class="codec">${esc(d.codec)}</div>`:''}${d.audio_line?`<div class="codec">Audio ${esc(d.audio_line)}</div>`:''}</div>`:'';
   const left=d.eta==null?'':(d.eta>=3600?Math.floor(d.eta/3600)+'h '+String(Math.floor(d.eta%3600/60)).padStart(2,'0')+'m':Math.floor(d.eta/60)+' min')+' left';
-  return `<button class="deck ${d.level==='ok'?'':d.level} ${fresh?'fresh':''} ${waiting?'wait':''}" data-id="${esc(d.id)}">
+  const q=quirk(d.id+d.name);
+  return `<button class="deck ${d.level==='ok'?'':d.level} ${fresh?'fresh':''} ${waiting?'wait':''} ${d.recording?'rolling':''}" data-id="${esc(d.id)}" style="--s1:${q%180}deg;--s2:${(q*7)%180}deg">
+    <div class="state ${d.recording?'rec':''}"><i class="screw"></i><span class="dot"></span><span>${esc(d.recording?'REC':state)}</span><i class="screw"></i></div>
     <div class="body">
-      <div class="state ${d.recording?'rec':''}"><span class="dot"></span>${esc(d.recording?'REC':state)}</div>
-      ${d.tc?`<div class="tc">${esc(d.tc)}</div>`:''}
+      ${d.tc?`<div class="tc"><span>${esc(d.tc)}</span>${segs(d.tc)}</div>`:''}
       ${d.clip?`<div class="clip">${esc(d.clip)}</div>`:''}
+      ${d.spec.length?`<div class="spec">${d.spec.map(x=>`<span class="${x.odd?'odd':''}" title="${esc(x.what)}${x.odd?', different from most decks':''}">${esc(x.text)}</span>`).join('')}</div>`:''}
       ${fmt}
       ${m!=null?`<div class="media"><div class="bar ${mcls}"><i style="width:${Math.max(0,Math.min(100,m))}%"></i></div>${Math.round(m)}%</div>`:''}
       ${left?`<div class="note">${esc(left)}</div>`:''}
       ${d.fit?`<div class="note">${esc(d.fit)}</div>`:''}
+      ${d.audio_note?`<div class="note aud">${esc(d.audio_note)}</div>`:''}
       ${why?`<div class="why">${why}</div>`:''}
+      ${why?`<div class="whys">${d.alerts.slice(0,3).map(a=>`<span class="${a.level}">${esc(a.short||a.msg)}</span>`).join('')}${d.alerts.length>3?`<span class="more">and ${d.alerts.length-3} more</span>`:''}</div>`:''}
       ${d.hidden?`<div class="note hid">${d.hidden} alarm${d.hidden===1?'':'s'} hidden</div>`:''}
+      <div class="lamps">${LAMPS.map(([k,t,full])=>(k!=='alarm'||d.lamps[k])?`<span class="${d.lamps[k]||''}" title="${full}"><i></i>${t}</span>`:'').join('')}</div>
     </div>
-    <div class="umd"><span>${esc(d.name)}</span><span>${esc(d.host.replace(/^\d+\.\d+\./,'.'))}</span></div>
+    <div class="umd">${tape(d.name,q)}<span>${esc(d.host.replace(/^\d+\.\d+\./,'.'))}</span></div>
   </button>`;
 }
 
 function render(){
   const n=S.decks.length, rec=S.decks.filter(d=>d.recording).length, off=S.decks.filter(d=>d.online===false).length;
   const crit=S.decks.filter(d=>d.level==='crit').length, warn=S.decks.filter(d=>d.level==='warn').length;
+  document.documentElement.dataset.master=crit?'crit':((warn||off)?'warn':'ok');
   $('counts').innerHTML=`${rec} of ${n} recording<small>${off?off+' offline, ':''}${crit} alert${crit===1?'':'s'}, ${warn} warning${warn===1?'':'s'}${S.armed?'':(S.auto_held?' (disarmed by hand until all decks stop)':(S.auto_arm?' (will arm when the decks roll)':' (not armed)'))}</small>`;
   document.documentElement.dataset.look=S.look;
   $('ver').textContent='Ki Pro Monitor v'+S.version+'. Watch-only: it never sends a command to a deck.'+(S.rec.on?' Saving deck readings to a file.':'');
@@ -1850,7 +2131,7 @@ function render(){
   $('arm').textContent=S.armed?'Armed':'Arm'; $('arm').classList.toggle('on',S.armed); $('arm').setAttribute('aria-pressed',S.armed);
   const keys=critKeys(); for(const k of [...acked]) if(!keys.includes(k)) acked.delete(k);
   const fresh=keys.filter(k=>!acked.has(k)); const freshIds=new Set(fresh.map(k=>k.split('|')[0]));
-  $('wall').innerHTML=S.decks.map(d=>tile(d,freshIds.has(d.id))).join('');
+  if(!renaming) $('wall').innerHTML=S.decks.map(d=>tile(d,freshIds.has(d.id))).join('');   // tiles hold still while a name is being written
   $('empty').hidden=n>0;
   $('banner').classList.toggle('show',fresh.length>0);
   if(fresh.length){const names=S.decks.filter(d=>freshIds.has(d.id)).map(d=>d.name);$('bmsg').textContent=(names.length===1?names[0]+' needs attention':names.length+' decks need attention: '+names.join(', '));}
@@ -1898,7 +2179,23 @@ $('arm').onclick=async()=>{ if(!S) return;
   if(S.armed && !confirm('Disarm? Decks that stop recording will no longer alert.')) return;
   await post('/api/settings',{armed:!S.armed}).catch(e=>alert(e.message)); tick(); };
 
-$('edit').onclick=()=>{ $('txt').value=(S?S.decks:[]).map(d=>d.name+', '+d.host).join('\n'); $('warn').value=S?S.media_warn_pct:15; $('warnmin').value=S?S.media_warn_min:20; $('plan').value=(S&&S.show_minutes)?Math.floor(S.show_minutes/60)+':'+String(S.show_minutes%60).padStart(2,'0'):''; $('auto').checked=S?S.auto_arm:true; $('look').value=S?S.look:'showpocket'; $('found').textContent=''; $('err').textContent=''; recFiles(); $('dlgDecks').showModal(); };
+// The deck list is kept as text, one "name, address" per line. The rows are a friendlier way to edit that text.
+function drawRows(){
+  const lines=$('txt').value.split('\n').map(l=>l.trim()).filter(Boolean);
+  $('rows').innerHTML=lines.map(l=>{const i=l.lastIndexOf(','); const name=i<0?'':l.slice(0,i).trim(), host=(i<0?l:l.slice(i+1)).trim();
+    return `<div class="drow"><input class="dn" type="text" value="${esc(name)}" placeholder="Name" aria-label="Deck name" autocomplete="off"><input class="dh" type="text" inputmode="decimal" value="${esc(host)}" placeholder="192.168.1.21" aria-label="IP address" autocomplete="off"><button type="button" class="quiet drm" aria-label="Remove ${esc(name||host)}">Remove</button></div>`;}).join('')
+    ||'<p>No decks yet. Add one, or search the network below.</p>';
+  document.querySelectorAll('.drm').forEach(b=>b.onclick=()=>{b.parentElement.remove(); syncTxt();});
+}
+function syncTxt(){
+  if(!$('txtBox').hidden) return;
+  $('txt').value=[...document.querySelectorAll('.drow')].map(r=>[r.querySelector('.dn').value.trim(),r.querySelector('.dh').value.trim()]).filter(([n,h])=>n||h).map(([n,h])=>(n||h)+', '+h).join('\n');
+}
+function showText(on){ if(on) syncTxt(); $('txtBox').hidden=!on; $('rows').hidden=$('rowsBtns').hidden=$('rowsHelp').hidden=on; if(!on) drawRows(); }
+$('addRow').onclick=()=>{ syncTxt(); $('txt').value+=($('txt').value.trim()?'\n':'')+'New deck, '; drawRows(); const n=document.querySelectorAll('.dn'); n[n.length-1].select(); };
+$('asText').onclick=()=>showText(true);
+$('asRows').onclick=()=>showText(false);
+$('edit').onclick=()=>{ $('txt').value=(S?S.decks:[]).map(d=>d.name+', '+d.host).join('\n'); showText(false); $('warn').value=S?S.media_warn_pct:15; $('warnmin').value=S?S.media_warn_min:20; $('plan').value=(S&&S.show_minutes)?Math.floor(S.show_minutes/60)+':'+String(S.show_minutes%60).padStart(2,'0'):''; $('auto').checked=S?S.auto_arm:true; $('look').value=S?S.look:'rack'; $('found').textContent=''; $('err').textContent=''; recFiles(); $('dlgDecks').showModal(); };
 $('rec').onclick=async()=>{ if(!S) return; $('err').textContent=''; try{ await post('/api/record',{on:!S.rec.on}); await tick(); recFiles(); }catch(e){ $('err').textContent=e.message; } };
 $('cancel').onclick=()=>$('dlgDecks').close();
 $('look').onchange=()=>{document.documentElement.dataset.look=$('look').value;};   // preview before saving
@@ -1912,6 +2209,7 @@ async function findDecks(){
   $('find').disabled=false;
 }
 function showFound(list,pre){
+  syncTxt();
   const box=$('found'), have=new Set($('txt').value.split('\n').map(l=>l.split(',').pop().trim()).filter(Boolean));
   const last=h=>+h.split(':')[0].split('.').pop();
   list.sort((a,b)=>a.host.localeCompare(b.host,undefined,{numeric:true}));
@@ -1919,7 +2217,7 @@ function showFound(list,pre){
   box.innerHTML=list.map((f,i)=>{const dup=have.has(f.host); return `<label class="chk"><input type="checkbox" class="fnd" data-i="${i}" ${dup?'disabled':'checked'}><span>${esc(f.name||f.model)}<small>${esc(f.host)}, ${esc(f.model)}${dup?', already in the list':''}</small></span></label>`;}).join('')
     +'<div class="row" style="justify-content:flex-start"><button id="addf">Add ticked decks to the list</button></div>';
   $('addf').onclick=()=>{ const lines=[...document.querySelectorAll('.fnd')].filter(c=>c.checked&&!c.disabled).map(c=>{const f=list[+c.dataset.i]; return (f.name||(f.model+' .'+last(f.host)))+', '+f.host;});
-    const t=$('txt'); t.value=(t.value.trim()?t.value.trim()+'\n':'')+lines.join('\n'); box.textContent=lines.length+' added to the list. Rename them if you like, then press Save.'; };
+    syncTxt(); const t=$('txt'); t.value=(t.value.trim()?t.value.trim()+'\n':'')+lines.join('\n'); if($('txtBox').hidden) drawRows(); box.textContent=lines.length+' added to the list. Rename them if you like, then press Save.'; };
 }
 async function preCheck(){
   const box=$('preBody'); box.innerHTML='<p>Checking…</p>';
@@ -1938,32 +2236,58 @@ $('pre').onclick=()=>{ $('dlgPre').showModal(); preCheck(); };
 $('preAgain').onclick=preCheck; $('preClose').onclick=()=>$('dlgPre').close();
 $('find').onclick=findDecks;
 $('find0').onclick=()=>{ $('edit').onclick(); findDecks(); };
-$('save').onclick=async()=>{ try{ await post('/api/devices',{text:$('txt').value}); await post('/api/settings',{media_warn_pct:$('warn').value,media_warn_min:$('warnmin').value,show_length:$('plan').value,auto_arm:$('auto').checked,look:$('look').value}); $('dlgDecks').close(); tick(); }catch(e){ $('err').textContent=e.message; } };
+$('save').onclick=async()=>{ try{ syncTxt(); await post('/api/devices',{text:$('txt').value}); await post('/api/settings',{media_warn_pct:$('warn').value,media_warn_min:$('warnmin').value,show_length:$('plan').value,auto_arm:$('auto').checked,look:$('look').value}); $('dlgDecks').close(); tick(); }catch(e){ $('err').textContent=e.message; } };
 
-$('wall').onclick=e=>{const b=e.target.closest('.deck'); if(!b) return; openId=b.dataset.id; fillDeck(true); $('dlgDeck').showModal();};
+// Choosing the tape renames the deck right there. Choosing anywhere else on a tile opens its full view.
+let renaming=false; const openSecs=new Set();
+function renameOnTape(id,strip){
+  const d=S.decks.find(x=>x.id===id); if(!d||renaming) return;
+  renaming=true;
+  const r=strip.getBoundingClientRect(), box=document.createElement('input');
+  box.id='tapeEdit'; box.type='text'; box.maxLength=60; box.value=d.name; box.autocomplete='off'; box.setAttribute('aria-label','Name for '+d.name);
+  box.style.left=(r.left+scrollX-2)+'px'; box.style.top=(r.top+scrollY-2)+'px'; box.style.width=Math.max(r.width+26,150)+'px'; box.style.minHeight=(r.height+4)+'px';
+  document.body.appendChild(box); strip.style.visibility='hidden'; box.focus(); box.select();
+  let done=false;
+  const finish=async save=>{ if(done) return; done=true; const v=box.value.trim(); box.remove(); renaming=false;
+    if(save&&v&&v!==d.name){ try{ await post('/api/deck',{id:d.id,name:v}); }catch(x){ alert(x.message); } }
+    tick(); };
+  box.onkeydown=e=>{ if(e.key==='Enter'){e.preventDefault();finish(true);} else if(e.key==='Escape'){e.preventDefault();finish(false);} };
+  box.onblur=()=>finish(true);
+}
+$('wall').onclick=e=>{const b=e.target.closest('.deck'); if(!b) return;
+  const strip=e.target.closest('.umd>span:first-child'); if(strip&&document.documentElement.dataset.look==='rack'){ renameOnTape(b.dataset.id,strip); return; }
+  openId=b.dataset.id; fillDeck(true); $('dlgDeck').showModal();};
 $('close').onclick=()=>$('dlgDeck').close(); $('dlgDeck').addEventListener('close',()=>openId=null);
 $('rescan').onclick=()=>post('/api/deck',{id:openId,rescan:true}).catch(e=>alert(e.message));
 function fillDeck(force){
   const d=S.decks.find(x=>x.id===openId); if(!d){$('dlgDeck').close();return;}
   if(!force && $('dBody').contains(document.activeElement)) return;
   $('dName').textContent=d.name+'  ('+d.host+')';
-  let h=`<p>${esc(d.online===false?'Offline':(d.state||'Checking…'))}${d.sysname?'. The deck calls itself “'+esc(d.sysname)+'”.':''}</p>`;
-  h+=`<label class="chk"><input type="checkbox" id="exp" ${d.expect?'checked':''}><span>Alert if this deck is not recording while armed<small>Turn off for a spare or a playback deck.</small></span></label>`;
-  h+=`<label class="chk"><input type="checkbox" id="tcc" ${d.tc_check?'checked':''}><span>Alert if timecode stops while this deck is recording<small>Turn off if this deck's timecode source does not run during a record.</small></span></label>`;
-  h+=`<label class="chk"><input type="checkbox" id="cmpc" ${d.compare?'checked':''}><span>Compare this deck's format and codec with the other decks<small>Turn off for a deck that is meant to record something different.</small></span></label>`;
-  if(d.can_hide||d.hidden){ h+='<h2>Alarms left over from earlier</h2><p>Hiding takes the alarms showing now off this tile. Each one comes back by itself if the deck clears it and raises it again.</p><div class="row" style="justify-content:flex-start;margin:0 0 6px">';
+  const row=q=>`<div class="kv">${esc(q.label)}: <b>${esc(q.value||'blank')}</b><small class="pid">${esc(q.id)}</small></div>`;
+  const fold=(k,title,body)=>`<details data-k="${k}" ${openSecs.has(k)?'open':''}><summary>${title}</summary>${body}</details>`;
+  let h=`<label for="nm" class="lbl">Name on the tape</label><input id="nm" type="text" maxlength="60" value="${esc(d.name)}" autocomplete="off">`;
+  h+=`<p class="stat">${esc(d.online===false?'Offline':(d.state||'Checking…'))}${d.sysname&&d.sysname!==d.name?' · the deck calls itself '+esc(d.sysname):''}</p>`;
+  if(d.alerts.length) h+=`<div class="readout">${d.alerts.map(a=>`<div class="${a.level}">${esc(a.msg)}</div>`).join('')}</div>`;
+  const full=[d.format,d.codec,d.audio_line?'Audio '+d.audio_line:''].filter(Boolean);
+  if(full.length) h+=`<p class="full"><b>${full.map(esc).join('<br>')}</b>${d.format_in?'<br>Input now '+esc(d.format_in):''}${d.clip?'<br>Clip '+esc(d.clip):''}${d.audio_note?'<br>'+esc(d.audio_note):''}</p>`;
+  h+=`<label class="chk"><input type="checkbox" id="exp" ${d.expect?'checked':''}><span>Alert if not recording while armed<small>Off for a spare or playback deck.</small></span></label>`;
+  h+=`<label class="chk"><input type="checkbox" id="tcc" ${d.tc_check?'checked':''}><span>Alert if timecode stops during a record<small>Off if its timecode does not run while recording.</small></span></label>`;
+  h+=`<label class="chk"><input type="checkbox" id="cmpc" ${d.compare?'checked':''}><span>Compare with the other decks<small>Off if this deck is meant to be different.</small></span></label>`;
+  if(d.can_hide||d.hidden){ h+='<div class="row" style="justify-content:flex-start;margin:10px 0 0">';
     if(d.can_hide) h+=`<button id="hide">Hide ${d.can_hide} current alarm${d.can_hide===1?'':'s'}</button>`;
     if(d.hidden) h+=`<button id="unhide" class="quiet">Show ${d.hidden} hidden</button>`;
-    h+='</div>'; }
-  if(d.params.length){ h+='<h2>Readouts found on this deck</h2><p>Untick any that give false alerts, such as an input you are not using.</p>';
-    const what={status:'Alerts on a fault',input:'Alerts on no video',alarm:'Warns when active',media:'Media level',info:'Shown only, never alerts',slot:'Shown only',flag:'Alerts when the deck raises it'};
-    for(const p of d.params) h+=`<label class="chk"><input type="checkbox" class="ign" value="${esc(p.id)}" ${p.ignored?'':'checked'} ${p.kind==='info'?'disabled':''}><span>${esc(p.label)}: <b>${esc(p.value==null?'no reading':p.value)}</b><small>${esc(what[p.kind]||'')}</small><small class="pid">${esc(p.id)}</small></span></label>`;
-  } else h+=`<p>${esc(d.scan_note|| (d.scanned?'This deck lists no extra alarm or media readouts.':'Deck parameters have not been read yet.'))}</p>`;
-  if(d.sources.length){ h+='<h2>Where the format and codec come from</h2><p>Every recording setting read from this deck. Compare with its front panel if the tile looks wrong.</p>';
-    for(const q of d.sources) h+=`<div class="chk" style="display:block;padding:6px 0;border-top:1px solid var(--line)">${esc(q.label)}: <b>${esc(q.value||'blank')}</b><small class="pid" style="display:block;color:var(--dim)">${esc(q.id)}</small></div>`; }
-  if(d.audio.length){ h+='<h2>Audio settings read from this deck</h2><p>Shown only. These never raise an alert, because nobody has yet checked them against a real deck.</p>';
-    for(const q of d.audio) h+=`<div class="chk" style="display:block;padding:6px 0;border-top:1px solid var(--line)">${esc(q.label)}: <b>${esc(q.value||'blank')}</b><small class="pid" style="display:block;color:var(--dim)">${esc(q.id)}</small></div>`; }
+    h+='</div><p class="hint">A hidden alarm comes back if the deck clears it and raises it again.</p>'; }
+  if(d.params.length){
+    const what={status:'Alerts on a fault',input:'Alerts on no video',alarm:'Warns when active',media:'Media level',info:'Shown only',slot:'Shown only',flag:'Alerts when raised'};
+    h+=fold('alarms',`Alarms this deck reports (${d.params.length})`,'<p class="hint">Untick any that give false alerts, such as an input you are not using.</p>'
+      +d.params.map(p=>`<label class="chk"><input type="checkbox" class="ign" value="${esc(p.id)}" ${p.ignored?'':'checked'} ${p.kind==='info'?'disabled':''}><span>${esc(p.label)}: <b>${esc(p.value==null?'no reading':p.value)}</b><small>${esc(what[p.kind]||'')}</small><small class="pid">${esc(p.id)}</small></span></label>`).join(''));
+  } else h+=`<p class="hint">${esc(d.scan_note|| (d.scanned?'This deck lists no extra alarm or media readouts.':'Deck parameters have not been read yet.'))}</p>`;
+  const read=[...d.sources,...d.audio];
+  if(read.length) h+=fold('read',`Settings read from this deck (${read.length})`,'<p class="hint">Compare with the deck\'s front panel if the tile looks wrong. Audio settings never raise an alert.</p>'+read.map(row).join(''));
   $('dBody').innerHTML=h;
+  document.querySelectorAll('#dBody details').forEach(x=>x.ontoggle=()=>{x.open?openSecs.add(x.dataset.k):openSecs.delete(x.dataset.k);});
+  $('nm').onchange=e=>{const v=e.target.value.trim(); if(!v){e.target.value=d.name;return;} post('/api/deck',{id:d.id,name:v}).then(()=>{$('dName').textContent=v+'  ('+d.host+')'; tick();}).catch(x=>alert(x.message));};
+  $('nm').onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();e.target.blur();}};
   $('exp').onchange=e=>post('/api/deck',{id:d.id,expect:e.target.checked}).catch(x=>alert(x.message));
   $('cmpc').onchange=e=>post('/api/deck',{id:d.id,compare:e.target.checked}).catch(x=>alert(x.message));
   $('tcc').onchange=e=>post('/api/deck',{id:d.id,tc_check:e.target.checked}).catch(x=>alert(x.message));

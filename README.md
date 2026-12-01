@@ -1,6 +1,7 @@
 # Ki Pro Monitor
 
-One status page for every AJA Ki Pro on the show network: recording state, timecode, media left, and alarms.
+One status page for every AJA Ki Pro on the show network: recording state, timecode, media left, format, audio
+channels and input, and alarms.
 It is watch-only. It reads status from the decks and never sends them a command.
 
 ## Use it
@@ -11,7 +12,12 @@ Download the app for your computer from the latest release, unzip it, and double
 - **Windows:** `KiProMonitor.exe`
 
 A small window shows the address to open on phones and tablets on the same network. Tap **Decks** on the page and
-list each Ki Pro as `name, IP address`. Only one computer runs the app; everyone else just uses a browser.
+give each Ki Pro a name and its IP address, or let it search the network. Only one computer runs the app; everyone
+else just uses a browser.
+
+Each deck is a small faceplate: a red bar across the top while it records, timecode, one short line for format,
+codec and audio, media left, and lamps for video, media, power and timecode. Click a deck for the full detail.
+Click the tape with its name to rename it.
 
 On each Ki Pro: a static IP on the same subnet, and User Authentication disabled.
 

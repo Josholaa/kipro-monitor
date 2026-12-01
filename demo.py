@@ -22,8 +22,7 @@ DECKS = [("Ultra 1 Main", "u"), ("Ultra 2 Backup", "u"), ("Ultra 3 ISO", "u"), (
 FIRST_DECK_PORT = 9701
 # what each button does to a pretend deck, and which kinds of deck have it
 ACTIONS = [("rec", "Recording", "ug"), ("freeze", "Timecode frozen", "ug"), ("video", "Video hit", "u"), ("low", "Drive nearly full", "ug"),
-           ("unformatted", "Media unformatted", "u"), ("odd", "Different format or codec", "ug"), ("off", "Not answering", "ug")]
-AUDIO = "eParamID_Demo_AudioSource"         # not a real Ki Pro parameter
+           ("unformatted", "Media unformatted", "u"), ("odd", "Different format or codec", "ug"), ("audio", "Different audio", "u"), ("off", "Not answering", "ug")]
 states = []
 
 
@@ -43,6 +42,7 @@ def apply(st, what, on):
     elif what == "off": st.off = on
     elif what == "low":
         st.pct, st.kb = (6.0, [300000.0, 9000000.0]) if on else (60.0, [2000000.0, 9000000.0])
+    elif what == "audio": st.ach = "2 Channels" if on else "8 Channels"
     elif what == "odd":
         if st.kind == "u": st.fmt = "1920x1080i 59.94" if on else "1920x1080p 59.94"
         else: st.enc = "High" if on else "Medium"
@@ -56,10 +56,6 @@ def deck_handler(st):
             if getattr(st, "off", False):
                 s.close_connection = True            # says nothing, like a deck with its cable pulled
                 return
-            if s.path.startswith("/descriptors"):    # one made-up audio setting, so the audio list has something to show
-                return s.out(json.dumps([{"param_id": AUDIO, "param_name": "Audio source (pretend)", "param_type": "enum"}]))
-            if s.path.endswith("paramid=" + AUDIO):
-                return s.out(json.dumps({"paramid": "1", "name": AUDIO, "value": "0", "value_name": "SDI embedded"}))
             Base.do_GET(s)
     return H
 
