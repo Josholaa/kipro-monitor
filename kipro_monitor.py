@@ -281,7 +281,7 @@ BENIGN = {"", "0", "ok", "uninitialized", "off", "none", "no", "normal", "clear"
           "no alarm", "no alarms", "inactive", "disabled", "n/a", "no warning"}
 HOST_RE = re.compile(r"^[A-Za-z0-9.\-]+(:\d{1,5})?$")
 
-VERSION = "16"
+VERSION = "17"
 NOTREC_HOLD = 6.0       # with auto-arm on, a stopped deck alerts after this many seconds (lets a stop-all disarm first)
 PARTIAL_ROLL = 15.0     # auto-arm when most decks have been recording this long, so a deck that never started alerts
 TC_STUCK = 8.0          # recording but timecode frozen this long = alert
@@ -2022,8 +2022,8 @@ html[data-look=table]{--bg:#fff; --text:#111; --dim:#666; --box:#f3f3f3; --line:
   <input id="warn" type="number" min="1" max="90" inputmode="numeric">
   <label class="lbl" for="warnmin">Warn when a drive has this many minutes left (0 is off)</label>
   <input id="warnmin" type="number" min="0" max="600" inputmode="numeric">
-  <label class="lbl" for="plan">Planned record length, such as 3:00 (blank is off)</label>
-  <input id="plan" type="text" placeholder="3:00">
+  <label class="lbl" for="plan">Planned record length, as hours:minutes. For example 3:00 is three hours</label>
+  <input id="plan" type="text" placeholder="Off. Nothing set" autocomplete="off">
   <label class="chk"><input type="checkbox" id="auto"><span>Arm automatically<small>Arms when the decks roll, disarms when they all stop.</small></span></label>
   </details>
   <details><summary>Look</summary>
@@ -2043,7 +2043,11 @@ html[data-look=table]{--bg:#fff; --text:#111; --dim:#666; --box:#f3f3f3; --line:
   <div class="row"><button class="quiet" id="rescan">Re-read deck parameters</button><button id="close">Close</button></div>
 </dialog>
 
-<dialog id="dlgPre"><h3>Pre-show check</h3><div id="preBody"></div>
+<dialog id="dlgPre"><h3>Pre-show check</h3>
+  <label class="lbl" for="plan2">Planned record length, as hours:minutes. For example 3:00 is three hours</label>
+  <div class="row" style="justify-content:flex-start;margin-top:0;flex-wrap:nowrap"><input id="plan2" type="text" placeholder="Off. Nothing set" autocomplete="off" style="max-width:11rem"><button id="planSet" type="button">Set</button></div>
+  <p class="hint" id="planMsg">Each deck then says whether its drives will last.</p>
+  <div id="preBody"></div>
   <div class="row"><button class="quiet" id="preAgain">Check again</button><button id="preClose">Close</button></div>
 </dialog>
 <script>
@@ -2232,7 +2236,16 @@ async function preCheck(){
   if(n) h+=`<p style="margin-top:14px">Checked on each deck: it answers, media is in and formatted, video is present, format and codec match the other decks, timecode is running, and ${r.plan?`space for a ${esc(r.plan)} record`:'media is above the low warning. No planned record length is set, so space for the show was not checked. Set one under Decks'}.</p>`;
   box.innerHTML=h;
 }
-$('pre').onclick=()=>{ $('dlgPre').showModal(); preCheck(); };
+const planText=()=>(S&&S.show_minutes)?Math.floor(S.show_minutes/60)+':'+String(S.show_minutes%60).padStart(2,'0'):'';
+async function setPlan(){
+  const msg=$('planMsg'); msg.className='hint';
+  try{ await post('/api/settings',{show_length:$('plan2').value}); }catch(e){ msg.className='err'; msg.textContent=e.message; return; }
+  msg.textContent='Saved. Checking the decks against it…'; $('preBody').innerHTML='<p>Checking…</p>';
+  await new Promise(r=>setTimeout(r,3000)); await tick();               // give every deck one read to judge its space
+  $('plan2').value=planText(); msg.textContent=S.show_minutes?'Each deck now says whether its drives will last.':'Off. Decks are not judged against a length.'; preCheck();
+}
+$('planSet').onclick=setPlan; $('plan2').onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();setPlan();}};
+$('pre').onclick=()=>{ $('plan2').value=planText(); $('planMsg').className='hint'; $('planMsg').textContent='Each deck then says whether its drives will last.'; $('dlgPre').showModal(); preCheck(); };
 $('preAgain').onclick=preCheck; $('preClose').onclick=()=>$('dlgPre').close();
 $('find').onclick=findDecks;
 $('find0').onclick=()=>{ $('edit').onclick(); findDecks(); };
