@@ -37,5 +37,22 @@ check('P5 no day asked: newest day, record still running', r2["day"] == r["days"
 csv = km.report_csv(r).splitlines()
 check('P6 spreadsheet: heading and one line per record', len(csv) == 4 and csv[0].startswith("Deck,Clip,Started") and "0:30:00" in csv[3], csv)
 check('P7 empty history gives an empty report', km.build_report([], "")["decks"] == [])
+# marks and the show log
+mrows = rows + [
+    {"kind": "mark", "id": "a1", "label": "Speaker on", "note": "", "tc": "01:05:00:10", "src": "Ultra 1", "t": day1 + 310,
+     "tcs": {"Ultra 1": "01:05:00:10", "GO 1": "00:04:59:00", "Ultra 2": "01:05:00:09"}, "rec": ["Ultra 1", "GO 1"]},
+    {"kind": "mark_edit", "id": "a1", "note": "Dr Patel", "t": day1 + 320},
+    {"kind": "mark", "id": "a2", "label": "Mark", "note": "", "tc": "01:06:00:00", "src": "Ultra 1", "tcs": {}, "rec": [], "t": day1 + 370},
+    {"kind": "mark_del", "id": "a2", "t": day1 + 380},
+    {"kind": "mark_edit", "id": "a2", "note": "too late", "t": day1 + 390},
+]
+lg = km.build_log(mrows, time.strftime("%Y-%m-%d", time.localtime(day1)), ["GO 1", "Ultra 1"])
+mk = [x for x in lg["rows"] if x["kind"] == "mark"]
+check('P8 one mark left, with its note; the removed one stays gone', len(mk) == 1 and (mk[0]["label"], mk[0]["note"], mk[0]["tc"]) == ("Speaker on", "Dr Patel", "01:05:00:10"), mk)
+check('P8 a recording deck on its own timecode is listed beside the mark, a deck in step is not', mk[0]["others"] == [{"deck": "GO 1", "tc": "00:04:59:00"}], mk[0]["others"])
+check('P9 the log holds marks only, no record starts or stops', [x["kind"] for x in lg["rows"]] == ["mark"], [x["kind"] for x in lg["rows"]])
+lcsv = km.log_csv(lg, ["GO 1", "Ultra 1"]).splitlines()
+check('P10 log spreadsheet: heading, one line per mark, a timecode column per deck', len(lcsv) == 2 and lcsv[0].startswith("Time,Timecode,What,Note,Timecode read from,GO 1 timecode,Ultra 1 timecode") and "Speaker on,Dr Patel,Ultra 1,00:04:59:00,01:05:00:10" in lcsv[1], lcsv)
+check('P10 empty history gives an empty log', km.build_log([], "")["rows"] == [])
 print('ALL PASS' if ok else 'SOME FAILED')
 sys.exit(0 if ok else 1)

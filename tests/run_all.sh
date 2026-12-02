@@ -31,6 +31,7 @@ python3 kipro_monitor.py --selftest || exit 1
 FAIL=0
 echo "== test_report.py"; python3 tests/test_report.py || FAIL=1
 echo "== test_demo.py"; python3 tests/test_demo.py || FAIL=1
+echo "== test_demomode.py"; python3 tests/test_demomode.py || FAIL=1
 run sim_record.py test_record.py || FAIL=1
 run sim_basic.py test_basic.py || FAIL=1
 if have_addrs; then

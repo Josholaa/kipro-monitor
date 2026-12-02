@@ -28,8 +28,23 @@ monitor makes to a deck are reads: `GET /config?action=get&paramid=…`, `GET /d
 - `tests/` holds simulated decks and the checks that run against them.
 - `python3 demo.py` runs the real monitor against six pretend decks, with buttons that make them roll, stop,
   lose video and so on. The owner has no Ki Pro at home, so show him each new feature working there.
+- **Demo mode** (v22, `demo_start`, `DemoDeck`): for someone with no Ki Pro. A quiet line at the bottom of the
+  Decks window (and on the empty first screen) starts six pretend decks inside the program, with a striped
+  demo bar and buttons to roll them and make things go wrong. The real deck list is set aside in memory, the
+  settings file is not written, and events and marks go to a throwaway history file, so a pretend show never
+  reaches a real report. It will not start while a real deck is recording or readings are being saved. The
+  owner asked that it stay out of the way during a show. `demo.py` is the older stand-alone version of the
+  same idea and still drives the tests' pretend decks.
 - **Show report** (`/report`, `build_report`): record starts and stops and every event are kept in a history
   file next to the settings, and turned into a per-day report with a spreadsheet download.
+- **Marks and the show log** (v21, `add_mark`, `build_log`, `/log`): buttons under the top bar (In, Out,
+  Mark, kept general on the owner's word because not every mark is a speaker; the wording is set on the log page) note the timecode of every deck at that moment in the
+  history file, with a note that can be typed after. The show timecode is the first deck in the list whose
+  timecode comes from outside it (LTC). `/log` is one list per day for the editor: marks only (the owner did not want
+  record starts and stops in it), with print, PDF and a spreadsheet. The monitor page shows the newest four
+  marks so it never grows; the log keeps them all. A mark is only a note on the monitor computer. Nothing goes to
+  a deck. A colleague asked for this to hand speaker entrance and exit times to playback. **Not confirmed on
+  real decks:** how close a mark's timecode is to the recording.
 - **Audio** (`kind: "audio"`, `audio_line`): the tile shows channel count and audio input, such as
   "Audio 16 ch, SDI/Fiber". Every audio setting a deck lists is in the tile detail view. Shown only. Nothing
   about audio may alert.

@@ -74,6 +74,22 @@ check('R9 show report: clip, timecode and length', all(x['clip'] == 'Show_A_Sim 
 check('R9 show report: spreadsheet has a heading and two lines', len(get(M + '/api/report.csv').strip().splitlines()) == 3)
 check('R9 show report page loads', 'Show report' in get(M + '/report'))
 
+# marks and the show log
+import re
+m = json.loads(post('/api/mark', {'label': 'Speaker on'}))['mark']
+post('/api/mark', {'id': m['id'], 'note': 'Dr Patel'})
+time.sleep(0.05)
+m2 = json.loads(post('/api/mark', {'label': 'Oops'}))['mark']; post('/api/mark', {'id': m2['id'], 'delete': True})
+lg = json.loads(get(M + '/api/log')); mk = [x for x in lg['rows'] if x['kind'] == 'mark']
+check('R10 a mark keeps the timecode, the wording and the note; a removed mark is gone', len(mk) == 1 and (mk[0]['label'], mk[0]['note'], mk[0]['tc']) == ('Speaker on', 'Dr Patel', m['tc']) and re.match(r'^\d\d.\d\d.\d\d.\d\d$', m['tc'] or ''), (m, mk))
+check('R10 the log holds marks only, no record starts or stops', [x['kind'] for x in lg['rows']] == ['mark'], [x['kind'] for x in lg['rows']])
+s10 = st()
+check('R10 the monitor page gets the mark and the buttons', [x['note'] for x in s10['marks']] == ['Dr Patel'] and s10['mark_buttons'] == ['In', 'Out', 'Mark'], (s10['marks'], s10['mark_buttons']))
+for n in range(4): post('/api/mark', {'label': 'M%d' % n}); time.sleep(0.02)
+s10 = st()
+check('R10 the monitor page keeps to the newest four marks, the log keeps them all', [x['label'] for x in s10['marks']] == ['M0', 'M1', 'M2', 'M3'] and s10['marks_today'] == 5 and len([x for x in json.loads(get(M + '/api/log'))['rows'] if x['kind'] == 'mark']) == 5, s10['marks'])
+check('R10 log spreadsheet and page load', len(get(M + '/api/log.csv').strip().splitlines()) == 6 and 'Show log' in get(M + '/log'))
+
 # play the file back as pretend decks and watch the monitor follow it
 tmp = tempfile.NamedTemporaryFile('w', suffix='.jsonl', delete=False, encoding='utf-8'); tmp.write(raw); tmp.close()
 play = subprocess.Popen([sys.executable, os.path.join(HERE, 'replay_decks.py'), tmp.name, '--port', '9421'], stdout=subprocess.PIPE, text=True)

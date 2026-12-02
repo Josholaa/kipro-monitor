@@ -30,6 +30,7 @@ import os
 import re
 import socket
 import sys
+import tempfile
 import threading
 import time
 import base64
@@ -286,7 +287,7 @@ BENIGN = {"", "0", "ok", "uninitialized", "off", "none", "no", "normal", "clear"
           "no alarm", "no alarms", "inactive", "disabled", "n/a", "no warning"}
 HOST_RE = re.compile(r"^[A-Za-z0-9.\-]+(:\d{1,5})?$")
 
-VERSION = "20"
+VERSION = "22"
 NOTREC_HOLD = 6.0       # with auto-arm on, a stopped deck alerts after this many seconds (lets a stop-all disarm first)
 PARTIAL_ROLL = 15.0     # auto-arm when most decks have been recording this long, so a deck that never started alerts
 TC_STUCK = 8.0          # recording but timecode frozen this long = alert
@@ -294,7 +295,8 @@ TCIN_LOST = 5.0         # incoming timecode frozen this long = the feed is gone
 TCIN_SETTLE = 10.0      # a real Ultra freezes its incoming timecode for about 4 seconds as a record starts
 
 DEFAULT_CONFIG = {"record": False, "poll_seconds": 2, "media_warn_pct": 15, "media_warn_min": 20, "auto_arm": True,
-                  "armed": False, "look": "rack", "show_minutes": 0, "devices": []}
+                  "armed": False, "look": "rack", "show_minutes": 0, "devices": [],
+                  "mark_buttons": ["In", "Out", "Mark"]}
 AUTO = {"suppress": False, "partial_since": None, "rolling": False}
 LOOKS = ("rack", "table")          # an older setting for a look that is gone falls back to the first
 SCAN_PORT = int(os.environ.get("KIPRO_SCAN_PORT", "80"))
@@ -318,6 +320,8 @@ HISTORY_PATH = CONFIG_PATH + ".history.jsonl"
 HISTORY_MAX = 5 * 1024 * 1024
 HISTORY_ON = False              # turned on in main(), so the build's self-test writes nothing
 history_lock = threading.Lock()
+MARKS = []                      # marks made on the page, read back from the history file at start
+mark_lock = threading.Lock()
 
 
 def history(row):
@@ -346,6 +350,7 @@ def history_open():
     except OSError:
         pass
     HISTORY_ON = True
+    MARKS[:] = marks_from(read_history())
     history({"kind": "boot"})
 
 
@@ -421,6 +426,82 @@ def report_csv(rep):
     return out.getvalue()
 
 
+# ---- marks and the show log ---------------------------------------------------------
+# A mark is a note of the timecode at the moment somebody pressed a button on the page: a speaker walking
+# on, a video rolling. Marks live in the same history file as the records. Nothing is sent to a deck.
+def tc_seconds(tc):
+    m = re.match(r"^(\d\d)\D(\d\d)\D(\d\d)", tc or "")
+    return int(m.group(1)) * 3600 + int(m.group(2)) * 60 + int(m.group(3)) if m else None
+
+
+def add_mark(label):
+    """Note every deck's timecode now. The show timecode is the first deck in the list whose timecode comes
+    from outside the deck (LTC and the like); failing that, the first deck with any timecode."""
+    tcs, src, fallback, rec = {}, "", "", []
+    for d in CONFIG["devices"]:
+        deck = DECKS.get(d["id"])
+        tc = deck.live_tc() if deck else ""
+        if not tc:
+            continue
+        tcs[d["name"]] = tc
+        fallback = fallback or d["name"]
+        with deck.lock:
+            feed = (deck.values.get("eParamID_TimecodeIn") or {}).get("text", "")
+            if is_recording(deck.values):
+                rec.append(d["name"])
+        if not src and feed and not feed.lower().startswith(("timecode value", "tc value")):
+            src = d["name"]
+    src = src or fallback
+    row = {"kind": "mark", "id": "%x" % int(time.time() * 1000), "label": str(label)[:60].strip() or "Mark", "note": "",
+           "tc": tcs.get(src, ""), "src": src, "tcs": tcs, "rec": rec}
+    history(row)
+    return row
+
+
+def marks_from(rows):
+    """Marks in order, with later edits applied and removed ones dropped."""
+    marks = {}
+    for r in rows:
+        k, i = r.get("kind"), r.get("id")
+        if k == "mark" and i:
+            marks[i] = dict(r)
+        elif k == "mark_edit" and i in marks:
+            marks[i].update({f: str(r[f])[:200] for f in ("label", "note") if f in r})
+        elif k == "mark_del":
+            marks.pop(i, None)
+    return sorted(marks.values(), key=lambda m: m.get("t", 0))
+
+
+def build_log(rows, day=None, order=()):
+    """One day's log for the editor: every mark, in time order. Record starts and stops are left out on the
+    owner's word; they are in the show report."""
+    out = []
+    for m in marks_from(rows):
+        base = tc_seconds(m.get("tc"))
+        others = [{"deck": n, "tc": tc} for n, tc in (m.get("tcs") or {}).items()
+                  if n in (m.get("rec") or []) and tc_seconds(tc) is not None and base is not None
+                  and abs(tc_seconds(tc) - base) > 1]      # a recording deck on its own timecode, such as a GO
+        out.append({"t": m.get("t", 0), "kind": "mark", "id": m["id"], "label": m.get("label", ""), "note": m.get("note", ""),
+                    "tc": m.get("tc", ""), "src": m.get("src", ""), "others": others,
+                    "tcs": m.get("tcs") or {}, "rec": m.get("rec") or []})
+    out.sort(key=lambda x: x["t"])
+    days = sorted({day_of(x["t"]) for x in out}, reverse=True)
+    if day not in days:
+        day = days[0] if days else day_of(time.time())
+    return {"day": day, "days": days, "rows": [x for x in out if day_of(x["t"]) == day]}
+
+
+def log_csv(lg, order=()):
+    names = [n for n in order if any(n in (x.get("tcs") or {}) for x in lg["rows"])]
+    out = io.StringIO()
+    w = csv.writer(out)
+    w.writerow(["Time", "Timecode", "What", "Note", "Timecode read from"] + ["%s timecode" % n for n in names])
+    for x in lg["rows"]:
+        w.writerow([time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(x["t"])), x["tc"], x["label"], x.get("note", ""), x.get("src", "")]
+                   + [(x.get("tcs") or {}).get(n, "") for n in names])
+    return out.getvalue()
+
+
 def load_config():
     global CONFIG
     cfg = dict(DEFAULT_CONFIG)
@@ -435,6 +516,8 @@ def load_config():
 
 
 def save_config():
+    if DEMO["on"]:                 # nothing from the demo is kept
+        return
     tmp = CONFIG_PATH + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(CONFIG, f, indent=2)
@@ -1356,6 +1439,216 @@ class Deck:
         self.snapshot = snap
 
 
+# ---- demo: pretend decks inside the app ----------------------------------------------
+# For someone with no Ki Pro in front of them. Six pretend decks run inside this program and the monitor
+# watches them like real ones. While the demo is on the real deck list is set aside in memory, nothing is
+# written to the settings file, and events and marks go to a throwaway history file, so a pretend show never
+# ends up in a real report. The pretend decks behave the way the notes in CLAUDE.md say a Ki Pro behaves.
+DEMO = {"on": False, "decks": [], "servers": [], "real": None}
+demo_lock = threading.Lock()
+DEMO_DECKS = [("Ultra 1 Main", "u"), ("Ultra 2 Backup", "u"), ("Ultra 3 ISO", "u"), ("GO 1", "g"), ("GO 2", "g"), ("Ultra 4 Spare", "u")]
+# what each demo button does to a pretend deck, and which kinds of deck have it (u Ultra, g GO)
+DEMO_ACTIONS = [("rec", "Recording", "ug"), ("freeze", "Timecode frozen", "ug"), ("novid", "No video", "ug"),
+                ("video", "Video hit", "u"), ("noltc", "Timecode feed pulled", "u"), ("low", "Drive nearly full", "ug"),
+                ("unformatted", "Media unformatted", "u"), ("odd", "Different format or codec", "ug"),
+                ("audio", "Different audio", "u"), ("off", "Not answering", "ug")]
+DEMO_ALARM = "CAEQABosChRJbnB1dCBGb3JtYXQgQ2hhbmdlZBIUSW5wdXQgRm9ybWF0IENoYW5nZWQaOQo3SW5wdXQgZm9ybWF0IGNoYW5nZWQgZHVyaW5nIHJlY29yZCwgcmVjb3JkaW5nIGNvbnRpbnVlZA=="
+
+
+class DemoDeck:
+    def __init__(self, name, kind):
+        self.name, self.kind, self.on = name, kind, set()
+        self.pct, self.kb, self.run, self.last = 60.0, [2000000.0, 9000000.0], 0.0, time.time()
+        self.frozen_at = self.ltc_at = None
+
+    def step(self):
+        """Move the pretend deck on: a GO counts timecode only while recording, and recording uses up space."""
+        now = time.time()
+        dt, self.last = now - self.last, now
+        if "rec" in self.on:
+            self.pct = max(0.0, self.pct - dt / 12.0)
+            self.kb = [max(0.0, self.kb[0] - 2000 * dt), max(0.0, self.kb[1] - 1500 * dt)]
+            if "freeze" not in self.on:
+                self.run += dt
+
+    def set(self, what, on):
+        (self.on.add if on else self.on.discard)(what)
+        if what == "freeze":
+            self.frozen_at = time.time() if on else None
+        elif what == "noltc":
+            self.ltc_at = time.time() if on else None
+        elif what == "low":
+            self.pct, self.kb = (6.0, [300000.0, 9000000.0]) if on else (60.0, [2000000.0, 9000000.0])
+
+    @staticmethod
+    def stamp(t):
+        return "%02d:%02d:%02d:%02d" % (t // 3600 % 24, t % 3600 // 60, t % 60, (t * 30) % 30)
+
+    def tc(self, at=None):
+        if self.kind == "g":                       # a preset that only runs while recording
+            return self.stamp(3600 + self.run)
+        lt = time.localtime(at or self.frozen_at or time.time())      # an Ultra on LTC: time of day
+        return self.stamp(lt.tm_hour * 3600 + lt.tm_min * 60 + lt.tm_sec + ((at or self.frozen_at or time.time()) % 1))
+
+    def values(self):
+        on, u = self.on, self.kind == "u"
+        v = {"eParamID_TransportState": ("2", "Recording") if "rec" in on else ("1", "Idle"),
+             "eParamID_CurrentClip": ("Clip_001", ""), "eParamID_SysName": (self.name, ""),
+             "eParamID_TransportTimecode": (self.tc(), ""), "eParamID_FileType": ("0", "mp4"),
+             "eParamID_TimecodeIn": ("3", "LTC") if u else ("0", "Timecode Value")}
+        if u:
+            v.update({
+                "eParamID_RecordFormat": ("16", "1920x1080i 59.94" if "odd" in on else "1920x1080p 59.94"),
+                "eParamID_CurrentMediaAvailable": (str(int(self.pct)), ""),
+                "eParamID_DetectInputFormat": ("0", "No Input") if "novid" in on else ("3", "1920x1080i 59.94") if "video" in on else ("16", "1920x1080p 59.94"),
+                "eParamID_MediaState": ("0", "Record-Play"), "eParamID_SelectedSlot": ("1", "S1"),
+                "eParamID_AudioChannels": ("1", "2 Channels" if "audio" in on else "8 Channels"),
+                "eParamID_AudioInSelect": ("0", "SDI/Fiber"), "eParamID_EncodeType": ("1", "ProRes 422 (HQ)"),
+                "eParamID_FileFormat": ("0", "MOV"),
+                "eParamID_Media_Unformatted_Alarm": (DEMO_ALARM if "unformatted" in on else "CAAQAA==", ""),
+                "eParamID_Input_Format_Changed_Alarm": (DEMO_ALARM if "video" in on else "CAAQAA==", ""),
+                "eParamID_Dropped_Frames_Alarm": ("CAAQAA==", "")})
+        else:
+            v.update({"eParamID_RecordFormat": ("0", "Unknown"), "eParamID_CurrentMediaAvailable": ("0", ""),
+                      "eParamID_MediaState": ("0", "Record-Play") if "rec" in on else ("1", "Data - LAN")})
+            for n in range(1, 5):
+                v["eParamID_Channel_%d_InputFormat" % n] = ("0", "Unknown") if n == 1 and "novid" in on else ("20", "1080p59.94")
+                v["eParamID_Ch%dEnable" % n] = ("1", "Enable")
+                v["eParamID_Channel_%d_Main_Record_Destination" % n] = (str(n + 4), "USB Port %d" % n)
+                v["eParamID_Channel_%d_Backup_Record_Destination" % n] = ("0", "None")
+                v["eParamID_AudioInput_%d" % n] = ("0", "Follows Video")
+                v["eParamID_Channel_%d_Encode_Profile" % n] = ("2", "High" if "odd" in on else "Medium")
+                v["eParamID_Channel_%d_Encode_BitDepth" % n] = ("0", "8-bit")
+                v["eParamID_Channel_%d_Chroma_Subsampling" % n] = ("0", "4:2:0")
+            for n in range(1, 6):
+                used = n < 3
+                v["eParamID_Media_Slot_%d_State" % n] = (("3", "MountedRW") if "rec" in on else ("2", "MountedRO")) if used else ("5", "UnMounted")
+                v["eParamID_Media_Slot_%d_Remaining_Capacity" % n] = (str(int(self.kb[n - 1])) if used else "0", "")
+                v["eParamID_Media_Slot_%d_Remaining_Percent" % n] = (str(int(self.kb[n - 1] / 100000)) if used else "0", "")
+        return v
+
+
+def demo_handler(st):
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def out(self, raw, code=200):
+            b = raw.encode()
+            self.send_response(code)
+            self.send_header("Content-Length", str(len(b)))
+            self.end_headers()
+            self.wfile.write(b)
+
+        def do_GET(self):
+            if "off" in st.on:                     # says nothing, like a deck with its cable pulled
+                self.close_connection = True
+                return
+            u = urllib.parse.urlparse(self.path)
+            q = urllib.parse.parse_qs(u.query)
+            st.step()
+            if u.path == "/descriptors":
+                return self.out("[]")
+            a, p = q.get("action", [""])[0], q.get("paramid", [""])[0]
+            if a == "connect":
+                return self.out('{"connectionid":3}')
+            if a == "wait_for_config_events":
+                if st.kind != "u":                 # the GO sends no timecode on this feed
+                    time.sleep(1)
+                    return self.out("[]")
+                time.sleep(0.03)
+                return self.out(json.dumps([{"param_id": P_TCIN, "str_value": st.tc(st.ltc_at or st.frozen_at)},
+                                            {"param_id": P_TC, "str_value": st.tc()}]))
+            v = st.values()
+            if a == "get" and p in v:
+                return self.out(json.dumps({"paramid": "1", "name": p, "value": v[p][0], "value_name": v[p][1]}))
+            self.out("{}", 404)
+    return H
+
+
+def demo_start():
+    """Returns an error to show, or None once the pretend decks are up."""
+    global HISTORY_PATH, MARKS
+    with demo_lock:
+        if DEMO["on"]:
+            return None
+        if rolling_decks()[1]:
+            return "A deck is recording. The demo can not start during a record."
+        if REC.f is not None:
+            return "Stop saving deck readings first. The demo would fill the file with pretend decks."
+        decks, servers, devices = [], [], []
+        try:
+            for n, (name, kind) in enumerate(DEMO_DECKS):
+                st = DemoDeck(name, kind)
+                srv = ThreadingHTTPServer(("127.0.0.1", 0), demo_handler(st))
+                srv.daemon_threads = True
+                threading.Thread(target=srv.serve_forever, daemon=True).start()
+                decks.append(st)
+                servers.append(srv)
+                devices.append({"id": str(9001 + n), "name": name, "host": "127.0.0.1:%d" % srv.server_address[1], "expect": True, "ignore": []})
+            fd, tmp = tempfile.mkstemp(prefix="kipro-demo-", suffix=".jsonl")
+            os.close(fd)
+        except OSError as e:
+            for srv in servers:
+                srv.shutdown()
+                srv.server_close()
+            return "Could not start the pretend decks: %s" % e
+        with config_lock:
+            DEMO["real"] = {"config": dict(CONFIG), "history": HISTORY_PATH, "marks": MARKS, "log": list(LOG), "auto": dict(AUTO)}
+            HISTORY_PATH, MARKS = tmp, []
+            LOG.clear()
+            CONFIG["devices"], CONFIG["armed"] = devices, False
+            AUTO.update(suppress=False, partial_since=None, rolling=False)
+            DEMO.update(on=True, decks=decks, servers=servers)
+            sync_decks()
+        return None
+
+
+def demo_stop():
+    global HISTORY_PATH, MARKS
+    with demo_lock:
+        if not DEMO["on"]:
+            return
+        real, tmp = DEMO["real"], HISTORY_PATH
+        with config_lock:
+            keep = {k: CONFIG[k] for k in ("look", "mark_buttons") if k in CONFIG}     # choices worth keeping
+            CONFIG.clear()
+            CONFIG.update(real["config"], **keep)
+            HISTORY_PATH, MARKS = real["history"], real["marks"]
+            LOG.clear()
+            LOG.extend(real["log"])
+            AUTO.update(real["auto"])
+            DEMO.update(on=False, real=None)
+            sync_decks()
+            save_config()
+        for srv in DEMO["servers"]:
+            srv.shutdown()
+            srv.server_close()
+        DEMO.update(decks=[], servers=[])
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+
+
+def demo_do(deck, what, on):
+    with demo_lock:
+        which = DEMO["decks"] if deck == "all" else [d for i, d in enumerate(DEMO["decks"]) if str(i) == str(deck)]
+        for st in which:
+            if what == "reset":
+                for w in list(st.on):
+                    st.set(w, False)
+            elif any(what == a[0] and st.kind in a[2] for a in DEMO_ACTIONS):
+                st.set(what, bool(on))
+
+
+def demo_status():
+    if not DEMO["on"]:
+        return {"on": False}
+    return {"on": True, "actions": DEMO_ACTIONS,
+            "decks": [{"name": d.name, "kind": d.kind, "on": sorted(d.on)} for d in DEMO["decks"]]}
+
+
 def sync_decks():
     """Start a watcher for every configured deck and stop watchers for removed ones."""
     wanted = {d["id"]: d for d in CONFIG["devices"]}
@@ -1637,6 +1930,11 @@ class Handler(BaseHTTPRequestHandler):
                 "decks": [DECKS[i].snapshot for i in order if i in DECKS],
                 "log": list(LOG)[:80],
                 "rec": REC.status(),
+                "mark_buttons": CONFIG.get("mark_buttons") or [],
+                "demo": demo_status(),
+                "marks": [{f: m.get(f, "") for f in ("id", "t", "label", "note", "tc")}
+                          for m in MARKS if day_of(m.get("t", 0)) == day_of(time.time())][-4:],   # the page shows the newest four
+                "marks_today": sum(1 for m in MARKS if day_of(m.get("t", 0)) == day_of(time.time())),
             })
         elif path == "/api/preflight":
             self.send(200, preflight())
@@ -1659,6 +1957,23 @@ class Handler(BaseHTTPRequestHandler):
                 self.send(200, rep)
         elif path == "/report":
             self.send(200, REPORT_PAGE.encode("utf-8"), "text/html; charset=utf-8")
+        elif path in ("/api/log", "/api/log.csv"):
+            day = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query).get("day", [""])[0]
+            names = [d["name"] for d in CONFIG["devices"]]
+            lg = build_log(read_history(), day, names)
+            if path.endswith(".csv"):
+                data = ("\ufeff" + log_csv(lg, names)).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/csv; charset=utf-8")
+                self.send_header("Content-Disposition", 'attachment; filename="kipro-show-log-%s.csv"' % lg["day"])
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(data)
+            else:
+                self.send(200, lg)
+        elif path == "/log":
+            self.send(200, LOG_PAGE.encode("utf-8"), "text/html; charset=utf-8")
         elif path == "/api/recordings":
             self.send(200, {"files": REC.files(), "folder": REC_DIR})
         elif path == "/api/recording":
@@ -1698,6 +2013,33 @@ class Handler(BaseHTTPRequestHandler):
             if bad or not pres:
                 return self.send(400, {"error": "Give the first three numbers of the decks' addresses, such as 192.168.1"})
             return self.send(200, {"found": scan(pres)})
+        if path == "/api/demo":             # pretend decks inside this program; no real deck is involved
+            if "on" in body and "what" not in body:
+                err = demo_start() if body["on"] else demo_stop()
+                return self.send(400, {"error": err}) if err else self.send(200, {"ok": True})
+            if not DEMO["on"]:
+                return self.send(400, {"error": "The demo is not on"})
+            demo_do(body.get("deck"), str(body.get("what", "")), body.get("on", True))
+            return self.send(200, {"ok": True})
+        if DEMO["on"] and path in ("/api/devices", "/api/scan", "/api/record"):
+            return self.send(400, {"error": "Leave the demo first. Nothing in the demo is kept."})
+        if path == "/api/mark":             # a note in the history file; nothing goes to a deck
+            global MARKS
+            with mark_lock:
+                if body.get("id"):
+                    if not any(m["id"] == body["id"] for m in MARKS):
+                        return self.send(404, {"error": "That mark is no longer there"})
+                    if body.get("delete"):
+                        history({"kind": "mark_del", "id": body["id"]})
+                    else:
+                        history(dict({f: str(body[f])[:200].strip() for f in ("label", "note") if f in body}, kind="mark_edit", id=body["id"]))
+                    MARKS = marks_from(MARKS + [dict(body, kind="mark_del" if body.get("delete") else "mark_edit")])
+                    return self.send(200, {"ok": True})
+                if not HISTORY_ON:
+                    return self.send(400, {"error": "Marks can not be saved on this computer"})
+                row = add_mark(body.get("label", ""))
+                MARKS.append(dict(row, t=round(time.time(), 1)))
+                return self.send(200, {"ok": True, "mark": {f: row[f] for f in ("id", "label", "tc", "src")}})
         with config_lock:
             if path == "/api/devices":
                 errors = set_devices_from_text(str(body.get("text", "")))
@@ -1708,6 +2050,8 @@ class Handler(BaseHTTPRequestHandler):
                     CONFIG["auto_arm"] = bool(body["auto_arm"])
                 if body.get("look") in LOOKS:
                     CONFIG["look"] = body["look"]
+                if isinstance(body.get("mark_buttons"), list):
+                    CONFIG["mark_buttons"] = [str(x)[:30].strip() for x in body["mark_buttons"] if str(x).strip()][:8]
                 if "armed" in body:
                     CONFIG["armed"] = bool(body["armed"])
                     rolling = bool(rolling_decks()[1])
@@ -1864,6 +2208,35 @@ header{position:sticky;top:0;z-index:5;background:var(--bg);border-bottom:1px so
 section{padding:0 12px 24px}
 h2{font-size:1.05rem;margin:18px 0 6px;letter-spacing:-.01em}
 #log{font-size:.9rem;line-height:1.5}
+#demo{border-bottom:1px solid var(--line)}
+#demo[hidden],#dpanel[hidden]{display:none}
+#dbar{display:flex;flex-wrap:wrap;gap:6px 8px;align-items:center;padding:8px 12px;color:#1d1a17;
+  background:repeating-linear-gradient(-45deg,#f0b429 0 14px,#e2a51c 14px 28px)}
+#dbar b{font-weight:800;letter-spacing:.14em;text-transform:uppercase;background:#1d1a17;color:#f0b429;padding:3px 9px;border-radius:3px}
+#dbar span{font-weight:600;margin-right:auto;background:rgba(240,180,41,.85);padding:2px 6px;border-radius:3px}
+#dbar button{min-height:0;padding:6px 11px;background:#1d1a17;color:#f2efe9;border:1px solid #000;box-shadow:none}
+#dpanel{padding:8px 12px 10px;background:var(--box)}
+#dpanel div{display:flex;flex-wrap:wrap;gap:5px;align-items:center;margin:4px 0}
+#dpanel span{width:8.5rem;font-weight:600;font-size:.9rem}
+#dpanel button{min-height:0;padding:4px 9px;font-size:.8rem}
+#dpanel button.on{background:var(--amber);border-color:var(--amber);color:var(--amber-ink);font-weight:700}
+[data-look=rack] #dpanel{background:#232527}
+[data-look=rack] #dpanel button.on{background:#f0b429;color:#1d1a17}
+#marks{display:flex;flex-wrap:wrap;gap:8px 14px;align-items:flex-start;padding:10px 12px;border-bottom:1px solid var(--line)}
+#marks[hidden]{display:none}
+#mbtns{display:flex;flex-wrap:wrap;gap:6px}
+#mlist{flex:1 1 320px;min-width:0;font-size:.9rem}
+#mlist div{display:flex;gap:10px;align-items:center;padding:2px 0}
+#mlist time,#mlist .mtc{color:var(--dim);font-variant-numeric:tabular-nums;flex:none}
+#mlist .mtc{color:var(--text);font-weight:600}
+#mlist b{flex:none}
+#mlist input{flex:1 1 140px;min-width:90px;font:inherit;color:inherit;background:none;border:0;border-bottom:1px dashed var(--line);padding:2px 0}
+#mlist .mx{flex:none;min-height:0;padding:0 7px;background:none;border:0;color:var(--dim);box-shadow:none}
+#marks>a{color:var(--dim);font-size:.85rem;align-self:center}
+[data-look=rack] #marks{background:linear-gradient(#2b2d30,#232527);border-bottom:1px solid #000;box-shadow:inset 0 1px 0 rgba(255,255,255,.06)}
+[data-look=rack] #mlist{font-family:var(--mono,ui-monospace,Menlo,monospace);font-size:.82rem;color:#d8d4ca}
+[data-look=rack] #mlist .mtc{color:#f0b24a}
+[data-look=rack] #marks>a{font-family:var(--cond);text-transform:uppercase;letter-spacing:.16em;font-size:.72rem}
 #log div{display:flex;gap:10px;border-top:1px solid var(--line);padding:4px 0}
 #log time{color:var(--dim);flex:none;font-variant-numeric:tabular-nums}
 #log .crit{color:var(--red-text)} #log .warn{color:var(--amber-text)} #log .ok{color:var(--green)}
@@ -2104,13 +2477,19 @@ html[data-look=table]{--bg:#fff; --text:#111; --dim:#666; --box:#f3f3f3; --line:
   <button id="pre" class="quiet">Pre-show check</button>
   <button id="edit" class="quiet">Decks</button>
 </header>
+<div id="demo" hidden><div id="dbar"><b>Demo</b><span>Pretend decks. Nothing here is real.</span>
+  <button data-demo="rec" data-v="1">Roll all</button><button data-demo="rec" data-v="0">Stop all</button><button data-demo="reset" data-v="1">Reset</button>
+  <button id="dmore" aria-expanded="false">Make things go wrong</button><button id="dleave">Leave demo</button></div>
+  <div id="dpanel" hidden></div></div>
 <div id="link">Lost contact with the monitor computer. This screen is not live.</div>
 <div id="banner"><span id="bmsg"></span><button id="ack">Acknowledge</button></div>
+<div id="marks" hidden><div id="mbtns"></div><div id="mlist"></div><a href="/log" id="mlink">Show log</a></div>
 <div id="cols"><span>Deck</span><span>State</span><span>Timecode</span><span>Format</span><span>Clip</span><span>Media</span><span>Alerts</span></div>
 <main id="wall"></main>
-<div id="empty" hidden><p>No decks yet.</p><button id="find0">Find Ki Pros on this network</button></div>
+<div id="empty" hidden><p>No decks yet.</p><button id="find0">Find Ki Pros on this network</button><button id="demo0" class="quiet">No Ki Pro here? Try it with pretend decks</button></div>
 <section><h2>Recent events</h2><div id="log"></div>
-<p style="margin:12px 0 0"><a href="/report" style="color:var(--text)">Show report: every record and alert, by day</a></p></section>
+<p style="margin:12px 0 0"><a href="/report" style="color:var(--text)">Show report: every record and alert, by day</a></p>
+<p style="margin:12px 0 0"><a href="/log" style="color:var(--text)">Show log: marks with timecode, for the editor</a></p></section>
 <div id="ver"></div>
 
 <dialog id="dlgDecks"><h3>Decks</h3>
@@ -2144,6 +2523,7 @@ html[data-look=table]{--bg:#fff; --text:#111; --dim:#666; --box:#f3f3f3; --line:
   <p id="recInfo" class="hint"></p>
   <div id="recFiles"></div>
   </details>
+  <p class="hint" id="demoLine" style="margin-top:14px">No Ki Pro here? <button id="demoGo" type="button" class="quiet" style="min-height:0;padding:4px 10px">Try it with pretend decks</button></p>
   <div class="err" id="err"></div>
   <div class="row"><button class="quiet" id="cancel">Cancel</button><button id="save">Save</button></div>
 </dialog>
@@ -2241,7 +2621,7 @@ function render(){
   $('counts').innerHTML=`${rec} of ${n} recording<small>${off?off+' offline, ':''}${crit} alert${crit===1?'':'s'}, ${warn} warning${warn===1?'':'s'}${S.armed?'':(S.auto_held?' (disarmed by hand until all decks stop)':(S.auto_arm?' (will arm when the decks roll)':' (not armed)'))}</small>`;
   document.documentElement.dataset.look=S.look;
   $('ver').textContent='Ki Pro Monitor v'+S.version+'. Watch-only: it never sends a command to a deck.'+(S.rec.on?' Saving deck readings to a file.':'');
-  recInfo();
+  recInfo(); renderMarks(); renderDemo();
   $('arm').textContent=S.armed?'Armed':'Arm'; $('arm').classList.toggle('on',S.armed); $('arm').setAttribute('aria-pressed',S.armed);
   const keys=critKeys(); for(const k of [...acked]) if(!keys.includes(k)) acked.delete(k);
   const fresh=keys.filter(k=>!acked.has(k)); const freshIds=new Set(fresh.map(k=>k.split('|')[0]));
@@ -2277,6 +2657,48 @@ async function tick(){
   }catch(e){ if(++misses>=3){$('link').style.display='block'; window._alarm=true; document.title='(!) NOT LIVE - Ki Pro Monitor';} }
 }
 setInterval(tick,1000); tick();
+// Demo: pretend decks inside the monitor, started from the Decks window.
+function renderDemo(){
+  const d=S.demo; $('demo').hidden=!d.on;
+  $('demoLine').firstChild.textContent=d.on?'The demo is on. ':'No Ki Pro here? ';
+  $('demoGo').textContent=d.on?'Leave the demo':'Try it with pretend decks';
+  for(const id of ['rows','rowsBtns','rowsHelp','find','range']) $(id).style.opacity=d.on?.4:'';
+  if(!d.on||$('dpanel').hidden) return;
+  $('dpanel').innerHTML=d.decks.map((x,i)=>`<div><span>${esc(x.name)}</span>${d.actions.filter(a=>a[2].includes(x.kind)).map(a=>`<button class="${x.on.includes(a[0])?'on':''}" aria-pressed="${x.on.includes(a[0])}" data-demo="${a[0]}" data-deck="${i}" data-v="${x.on.includes(a[0])?0:1}">${esc(a[1])}</button>`).join('')}</div>`).join('');
+}
+async function demoSet(on){
+  if(on&&S.decks.length&&!confirm('Start the demo? Your deck list is set aside and comes back when you leave the demo.')) return;
+  try{ await post('/api/demo',{on}); $('dlgDecks').close(); $('dpanel').hidden=true; $('dmore').setAttribute('aria-expanded','false'); await tick(); }
+  catch(e){ if($('dlgDecks').open) $('err').textContent=e.message; else alert(e.message); }
+}
+$('demoGo').onclick=()=>demoSet(!S.demo.on);
+$('dleave').onclick=()=>demoSet(false);
+$('demo0').onclick=()=>demoSet(true);
+$('dmore').onclick=()=>{ const p=$('dpanel'); p.hidden=!p.hidden; $('dmore').setAttribute('aria-expanded',String(!p.hidden)); renderDemo(); };
+$('demo').addEventListener('click',e=>{ const b=e.target.closest('button[data-demo]'); if(b) post('/api/demo',{deck:b.dataset.deck||'all',what:b.dataset.demo,on:b.dataset.v==='1'}).then(()=>tick()).catch(x=>alert(x.message)); });
+
+// Marks: a button notes the timecode at that moment, for the log that goes to the editor.
+let marksKey='';
+function renderMarks(){
+  $('marks').hidden=!S.decks.length||!S.mark_buttons.length;
+  const bk=JSON.stringify(S.mark_buttons);
+  if($('mbtns').dataset.k!==bk){ $('mbtns').dataset.k=bk; $('mbtns').innerHTML=S.mark_buttons.map(b=>`<button data-mark="${esc(b)}">${esc(b)}</button>`).join(''); }
+  $('mlink').textContent=S.marks_today>S.marks.length?'Show log, all '+S.marks_today+' marks':'Show log';
+  const k=JSON.stringify(S.marks);
+  if(k===marksKey||$('mlist').contains(document.activeElement)) return;      // hold still while a note is being typed
+  marksKey=k;
+  $('mlist').innerHTML=S.marks.slice().reverse().map(m=>`<div data-id="${esc(m.id)}"><time>${new Date(m.t*1000).toLocaleTimeString([], {hour12:false})}</time><span class="mtc">${esc(m.tc||'no timecode')}</span><b>${esc(m.label)}</b><input value="${esc(m.note)}" placeholder="Add a note, such as a name" aria-label="Note for ${esc(m.label)}"><button class="mx" title="Remove this mark" aria-label="Remove this mark">×</button></div>`).join('');
+}
+$('mbtns').addEventListener('click',async e=>{
+  const b=e.target.closest('button[data-mark]'); if(!b) return;
+  try{ await post('/api/mark',{label:b.dataset.mark}); }catch(x){ alert(x.message); return; }
+  if($('mlist').contains(document.activeElement)) document.activeElement.blur();
+  await tick(); const i=$('mlist').querySelector('input'); if(i) i.focus();
+});
+$('mlist').addEventListener('change',e=>{ const r=e.target.closest('div[data-id]'); if(r&&e.target.tagName==='INPUT') post('/api/mark',{id:r.dataset.id,note:e.target.value}).catch(x=>alert(x.message)); });
+$('mlist').addEventListener('keydown',e=>{ if(e.key==='Enter'&&e.target.tagName==='INPUT') e.target.blur(); });
+$('mlist').addEventListener('click',e=>{ const r=e.target.closest('div[data-id]'); if(r&&e.target.classList.contains('mx')&&confirm('Remove this mark from the log?')) post('/api/mark',{id:r.dataset.id,delete:true}).then(()=>tick()).catch(x=>alert(x.message)); });
+
 // Timecode. A deck sends its timecode about 12 times a second, so the page asks for it on its own quick
 // request. Between two readings the page counts the frames itself, so the display rolls through every frame
 // like the deck's front panel, and each reading corrects the count. When readings stop changing, counting
@@ -2424,7 +2846,7 @@ $('pre').onclick=()=>{ $('plan2').value=planText(); $('planMsg').className='hint
 $('preAgain').onclick=preCheck; $('preClose').onclick=()=>$('dlgPre').close();
 $('find').onclick=findDecks;
 $('find0').onclick=()=>{ $('edit').onclick(); findDecks(); };
-$('save').onclick=async()=>{ try{ syncTxt(); await post('/api/devices',{text:$('txt').value}); await post('/api/settings',{media_warn_pct:$('warn').value,media_warn_min:$('warnmin').value,show_length:$('plan').value,auto_arm:$('auto').checked,look:$('look').value}); $('dlgDecks').close(); tick(); }catch(e){ $('err').textContent=e.message; } };
+$('save').onclick=async()=>{ try{ syncTxt(); if(!S.demo.on) await post('/api/devices',{text:$('txt').value}); await post('/api/settings',{media_warn_pct:$('warn').value,media_warn_min:$('warnmin').value,show_length:$('plan').value,auto_arm:$('auto').checked,look:$('look').value}); $('dlgDecks').close(); tick(); }catch(e){ $('err').textContent=e.message; } };
 
 // Choosing the tape renames the deck right there. Choosing anywhere else on a tile opens its full view.
 let renaming=false; const openSecs=new Set();
@@ -2606,6 +3028,89 @@ load('');
 """
 
 
+LOG_PAGE = r"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Show log - Ki Pro Monitor</title>
+<style>
+:root{--bench:#1b1c1e;--paper:#f4f0e4;--ink:#1d1b17;--soft:#6d685c;--rule:rgba(0,0,0,.16);--red:#b8321f;
+  --cond:"Avenir Next Condensed","Roboto Condensed","Arial Narrow","Helvetica Neue",Arial,sans-serif;
+  --mono:ui-monospace,"SF Mono",Menlo,Consolas,monospace}
+*{box-sizing:border-box}
+body{margin:0;padding:14px 12px 40px;background:var(--bench);color:#d8d4ca;font:16px/1.4 system-ui,-apple-system,"Segoe UI",sans-serif}
+.bar{max-width:820px;margin:0 auto 12px;display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.bar button,.bar select,.bar a.btn,details input{font:600 .8rem var(--cond);letter-spacing:.08em;text-transform:uppercase;color:#e9e6de;background:linear-gradient(#474a4e,#34373a);border:1px solid #000;border-radius:4px;padding:9px 13px;min-height:40px;text-decoration:none;cursor:pointer;box-shadow:inset 0 1px 0 rgba(255,255,255,.1)}
+.bar a.btn{display:inline-flex;align-items:center}
+.bar a.back{margin-left:auto;color:#9a9c9f;font:600 .76rem var(--cond);letter-spacing:.14em;text-transform:uppercase}
+:is(button,select,a,input,summary):focus-visible{outline:2px solid #f0b24a;outline-offset:2px}
+details{max-width:820px;margin:0 auto 14px;color:#9a9c9f;font-size:.88rem}
+summary{cursor:pointer;width:fit-content}
+details div{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}
+details input{flex:1 1 240px;text-transform:none;letter-spacing:0;font:inherit;background:#101112;cursor:text}
+.sheet{max-width:820px;margin:0 auto;padding:26px 30px 22px;color:var(--ink);border-radius:2px;
+  background:repeating-linear-gradient(90deg,rgba(0,0,0,.022) 0 1px,transparent 1px 5px),linear-gradient(#f7f3e8,#ece7d8);
+  box-shadow:0 1px 0 rgba(255,255,255,.5) inset,0 10px 26px rgba(0,0,0,.5)}
+.head{display:flex;justify-content:space-between;align-items:flex-end;gap:12px;flex-wrap:wrap;padding-bottom:10px;border-bottom:3px double var(--ink)}
+h1{margin:0;font:700 2rem/1 var(--cond);letter-spacing:.14em;text-transform:uppercase}
+#sub{margin:0;text-align:right;font:.86rem/1.35 var(--mono);color:var(--soft)}
+#sub b{display:block;color:var(--ink);font-size:.95rem}
+.grid{display:grid;grid-template-columns:auto auto auto 1fr auto}     /* one grid, so headings sit over their columns */
+.cols,.row{display:contents}
+.cols>span{padding:10px 18px 5px 0;font:600 .68rem var(--cond);letter-spacing:.18em;text-transform:uppercase;color:var(--soft)}
+.row>*{padding:8px 18px 8px 0;border-top:1px dashed var(--rule);line-height:1.75rem}
+.row>.x{padding-right:0;display:flex;align-items:flex-start}
+.t{font:.82rem var(--mono);color:var(--soft)}
+.tc{font:700 1.08rem var(--mono);letter-spacing:.02em;white-space:nowrap}
+.tc small{display:block;font:.72rem/1.3 var(--mono);color:var(--soft);letter-spacing:0}
+.what input{min-width:3.5em;max-width:11em;line-height:1.2;font:700 .8rem var(--cond);letter-spacing:.12em;text-transform:uppercase;color:var(--ink);background:none;border:1.5px solid var(--ink);border-radius:3px 6px 4px 7px;padding:2px 7px;field-sizing:content}
+.note input{width:100%;font:inherit;line-height:1.3;color:var(--ink);background:none;border:0;border-bottom:1px solid transparent;padding:1px 0}
+.note input:hover,.note input:focus{border-bottom:1px dashed var(--soft)}
+.note input::placeholder{color:rgba(0,0,0,.3)}
+.x{border:0;background:none;color:var(--soft);font-size:1rem;cursor:pointer}
+.none{padding:22px 0 8px;color:var(--soft)}
+#foot{margin:18px 0 0;padding-top:10px;border-top:1px solid var(--ink);font-size:.72rem;line-height:1.45;color:var(--soft)}
+@media (max-width:600px){ .sheet{padding:18px 14px} h1{font-size:1.5rem}
+  .grid{display:block} .cols{display:none} .row{display:grid;grid-template-columns:auto 1fr auto;gap:0 10px;padding:8px 0;border-top:1px dashed var(--rule)}
+  .row>*{padding:0;border:0} .t{grid-column:1/-1;line-height:1.3} .tc,.what,.row>.x{grid-row:2} .row>.x{grid-column:3} .note{grid-column:1/-1;grid-row:3} }
+@media print{ body{background:#fff;padding:0} .bar,details,.x{display:none} .sheet{max-width:none;padding:0;background:none;box-shadow:none}
+  .row{break-inside:avoid} .note input:placeholder-shown{visibility:hidden} }
+</style></head><body>
+<div class="bar"><select id="day" aria-label="Day"></select><button id="print">Print or save as PDF</button><a class="btn" id="csv" href="#">Download spreadsheet</a><a class="back" href="/">Back to the monitor</a></div>
+<details><summary>Change the mark buttons</summary><div><input id="btns" aria-label="Mark buttons on the monitor, with commas between"><button class="x" id="saveBtns" style="color:#e9e6de;font:600 .8rem var(--cond);letter-spacing:.08em;text-transform:uppercase">Save</button></div><p style="margin:6px 0 0">Names with commas between, such as In, Out, Mark. They show on the monitor page.</p></details>
+<div class="sheet">
+  <div class="head"><h1>Show log</h1><p id="sub"></p></div>
+  <div id="out"></div>
+  <p id="foot"></p>
+</div>
+<script>
+const $=id=>document.getElementById(id);
+const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const clock=t=>t?new Date(t*1000).toLocaleTimeString([], {hour12:false}):'';
+async function post(path,body){ const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}); const j=await r.json().catch(()=>({})); if(!r.ok) throw new Error(j.error||'Could not save'); return j; }
+async function load(day){
+  let r; try{ r=await (await fetch('/api/log?day='+encodeURIComponent(day||''),{cache:'no-store'})).json(); }catch(e){ $('out').innerHTML='<p class="none">Could not reach the monitor computer.</p>'; return; }
+  $('day').innerHTML=(r.days.length?r.days:[r.day]).map(d=>`<option ${d===r.day?'selected':''}>${d}</option>`).join('');
+  $('csv').href='/api/log.csv?day='+r.day;
+  const n=r.rows.length;
+  $('sub').innerHTML='<b>'+esc(new Date(r.day+'T12:00:00').toLocaleDateString([], {weekday:'long',year:'numeric',month:'long',day:'numeric'}))+'</b>'+n+' mark'+(n===1?'':'s');
+  let h='<div class="grid"><div class="cols"><span>Time</span><span>Timecode</span><span>What</span><span>Note</span><span></span></div>';
+  for(const x of r.rows){
+    h+=`<div class="row" data-id="${esc(x.id)}"><span class="t">${clock(x.t)}</span><span class="tc">${esc(x.tc||'no timecode')}${x.others.map(o=>`<small>${esc(o.deck)} ${esc(o.tc)}</small>`).join('')}</span><span class="what"><input data-f="label" value="${esc(x.label)}" size="${Math.max(3,x.label.length)}" aria-label="What"></span><span class="note"><input data-f="note" value="${esc(x.note)}" placeholder="Add a note" aria-label="Note"></span><button class="x" title="Remove this mark" aria-label="Remove this mark">×</button></div>`;
+  }
+  h+='</div>';
+  $('out').innerHTML=r.rows.length?h:'<p class="none">Nothing on this day yet. Press a mark button on the monitor page to note the timecode.</p>';
+  $('foot').textContent='Times are from the monitor computer. A mark is the timecode the monitor had when the button was pressed, so allow for the time it took to press it. This log is new and has not yet been checked against real decks: compare a mark or two with the recording before relying on it.';
+}
+$('out').addEventListener('change',e=>{ const r=e.target.closest('[data-id]'); if(r&&e.target.dataset.f) post('/api/mark',{id:r.dataset.id,[e.target.dataset.f]:e.target.value}).catch(x=>alert(x.message)); });
+$('out').addEventListener('keydown',e=>{ if(e.key==='Enter'&&e.target.tagName==='INPUT') e.target.blur(); });
+$('out').addEventListener('click',e=>{ const r=e.target.closest('[data-id]'); if(r&&e.target.classList.contains('x')&&confirm('Remove this mark from the log?')) post('/api/mark',{id:r.dataset.id,delete:true}).then(()=>load($('day').value)).catch(x=>alert(x.message)); });
+$('day').onchange=()=>load($('day').value);
+$('print').onclick=()=>window.print();
+fetch('/api/status',{cache:'no-store'}).then(r=>r.json()).then(s=>{ $('btns').value=s.mark_buttons.join(', '); });
+$('saveBtns').onclick=()=>post('/api/settings',{mark_buttons:$('btns').value.split(',')}).then(()=>{ $('saveBtns').textContent='Saved'; setTimeout(()=>$('saveBtns').textContent='Save',1500); }).catch(x=>alert(x.message));
+load('');
+</script></body></html>
+"""
+
+
 def selftest(gui):
     """Used by the automated build to prove a packaged copy really starts. Touches no settings."""
     srv = Server(("127.0.0.1", 0), Handler)
@@ -2618,6 +3123,7 @@ def selftest(gui):
     assert decode_alarm("CAEQAA==") == (True, "") and decode_alarm("CAAQAA==") == (False, ""), "alarm decode"
     assert "Show report" in http_get("127.0.0.1:%d" % port, "/report", 5), "report page did not load"
     assert json.loads(http_get("127.0.0.1:%d" % port, "/api/report", 5))["decks"] == [], "report did not load"
+    assert "Show log" in http_get("127.0.0.1:%d" % port, "/log", 5), "log page did not load"
     if gui:
         run_window("http://localhost:%d" % port, "http://192.168.1.32:%d" % port, close_after_ms=1500)
     srv.shutdown()
