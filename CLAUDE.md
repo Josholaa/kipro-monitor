@@ -42,7 +42,10 @@ monitor makes to a deck are reads: `GET /config?action=get&paramid=…`, `GET /d
   history file, with a note that can be typed after. The show timecode is the first deck in the list whose
   timecode comes from outside it (LTC). `/log` is one list per day for the editor: marks only (the owner did not want
   record starts and stops in it), with print, PDF and a spreadsheet. The monitor page shows the newest four
-  marks so it never grows; the log keeps them all. A mark is only a note on the monitor computer. Nothing goes to
+  marks so it never grows; the log keeps them all. The sheet carries no small print or caveats: the owner
+  had the disclaimer removed because the sheet goes to other people. Say the limits to him, not on the sheet.
+  The same goes for the show report and any other page: on 2 Dec 2026 he asked for all disclaimers to go
+  ("no warnings to freak people out"). Do not add caveat text to the app. Keep telling him the limits in replies. A mark is only a note on the monitor computer. Nothing goes to
   a deck. A colleague asked for this to hand speaker entrance and exit times to playback. **Not confirmed on
   real decks:** how close a mark's timecode is to the recording.
 - **Audio** (`kind: "audio"`, `audio_line`): the tile shows channel count and audio input, such as

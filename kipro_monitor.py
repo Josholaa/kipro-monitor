@@ -287,7 +287,7 @@ BENIGN = {"", "0", "ok", "uninitialized", "off", "none", "no", "normal", "clear"
           "no alarm", "no alarms", "inactive", "disabled", "n/a", "no warning"}
 HOST_RE = re.compile(r"^[A-Za-z0-9.\-]+(:\d{1,5})?$")
 
-VERSION = "23"
+VERSION = "24"
 NOTREC_HOLD = 6.0       # with auto-arm on, a stopped deck alerts after this many seconds (lets a stop-all disarm first)
 PARTIAL_ROLL = 15.0     # auto-arm when most decks have been recording this long, so a deck that never started alerts
 TC_STUCK = 8.0          # recording but timecode frozen this long = alert
@@ -3002,7 +3002,6 @@ td.n{font-variant-numeric:tabular-nums;white-space:nowrap}
 <p id="sub"></p>
 <div class="bar"><select id="day" aria-label="Day"></select><button id="print">Print or save as PDF</button><a id="csv" href="#">Download as a spreadsheet</a><a href="/">Back to the monitor</a></div>
 <div id="out"></div>
-<p id="foot"></p>
 <script>
 const $=id=>document.getElementById(id);
 const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
@@ -3024,7 +3023,6 @@ async function load(day){
   h+='<h2>Alerts and warnings</h2>';
   h+=r.alerts.length?'<div class="scroll"><table><tr><th>Time</th><th>Deck</th><th>What happened</th></tr>'+r.alerts.map(a=>`<tr><td class="n">${clock(a.t)}</td><td>${esc(a.deck)}</td><td class="${esc(a.level)}">${esc(a.msg)}</td></tr>`).join('')+'</table></div>':'<p>None on this day.</p>';
   $('out').innerHTML=h;
-  $('foot').textContent='Times are from the monitor computer. Each deck is read every '+r.poll_seconds+' seconds, so starts, stops and timecode can be up to '+r.poll_seconds+' seconds late. This report is new and has not yet been checked against real decks: compare a few clips with the decks before relying on it.';
 }
 $('day').onchange=()=>load($('day').value);
 $('print').onclick=()=>window.print();
@@ -3071,7 +3069,7 @@ h1{margin:0;font:700 2rem/1 var(--cond);letter-spacing:.14em;text-transform:uppe
 .note input::placeholder{color:rgba(0,0,0,.3)}
 .x{border:0;background:none;color:var(--soft);font-size:1rem;cursor:pointer}
 .none{padding:22px 0 8px;color:var(--soft)}
-#foot{margin:18px 0 0;padding-top:10px;border-top:1px solid var(--ink);font-size:.72rem;line-height:1.45;color:var(--soft)}
+.sheet{padding-bottom:30px}
 @media (max-width:600px){ .sheet{padding:18px 14px} h1{font-size:1.5rem}
   .grid{display:block} .cols{display:none} .row{display:grid;grid-template-columns:auto 1fr auto;gap:0 10px;padding:8px 0;border-top:1px dashed var(--rule)}
   .row>*{padding:0;border:0} .t{grid-column:1/-1;line-height:1.3} .tc,.what,.row>.x{grid-row:2} .row>.x{grid-column:3} .note{grid-column:1/-1;grid-row:3} }
@@ -3083,7 +3081,6 @@ h1{margin:0;font:700 2rem/1 var(--cond);letter-spacing:.14em;text-transform:uppe
 <div class="sheet">
   <div class="head"><h1>Show log</h1><p id="sub"></p></div>
   <div id="out"></div>
-  <p id="foot"></p>
 </div>
 <script>
 const $=id=>document.getElementById(id);
@@ -3102,7 +3099,6 @@ async function load(day){
   }
   h+='</div>';
   $('out').innerHTML=r.rows.length?h:'<p class="none">Nothing on this day yet. Press a mark button on the monitor page to note the timecode.</p>';
-  $('foot').textContent='Times are from the monitor computer. A mark is the timecode the monitor had when the button was pressed, so allow for the time it took to press it. This log is new and has not yet been checked against real decks: compare a mark or two with the recording before relying on it.';
 }
 $('out').addEventListener('change',e=>{ const r=e.target.closest('[data-id]'); if(r&&e.target.dataset.f) post('/api/mark',{id:r.dataset.id,[e.target.dataset.f]:e.target.value}).catch(x=>alert(x.message)); });
 $('out').addEventListener('keydown',e=>{ if(e.key==='Enter'&&e.target.tagName==='INPUT') e.target.blur(); });
