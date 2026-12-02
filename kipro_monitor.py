@@ -287,7 +287,7 @@ BENIGN = {"", "0", "ok", "uninitialized", "off", "none", "no", "normal", "clear"
           "no alarm", "no alarms", "inactive", "disabled", "n/a", "no warning"}
 HOST_RE = re.compile(r"^[A-Za-z0-9.\-]+(:\d{1,5})?$")
 
-VERSION = "24"
+VERSION = "25"
 NOTREC_HOLD = 6.0       # with auto-arm on, a stopped deck alerts after this many seconds (lets a stop-all disarm first)
 PARTIAL_ROLL = 15.0     # auto-arm when most decks have been recording this long, so a deck that never started alerts
 TC_STUCK = 8.0          # recording but timecode frozen this long = alert
@@ -2184,7 +2184,7 @@ header{position:sticky;top:0;z-index:5;background:var(--bg);border-bottom:1px so
 .deck{background:var(--box);border:2px solid var(--line);border-radius:6px;display:flex;flex-direction:column;min-height:132px;cursor:pointer;text-align:left;padding:0;overflow:hidden}
 .deck .body{padding:10px 11px 7px;flex:1;display:flex;flex-direction:column;gap:5px;min-width:0}
 .state{display:flex;align-items:center;gap:7px;font-weight:700;padding:9px 11px 0}
-.lamps,.screw,.tcseg,.spec,.whys{display:none}
+.lamps,.tcseg,.spec,.whys{display:none}
 .dot{width:10px;height:10px;border-radius:50%;background:var(--dim);flex:none}
 .rec .dot{background:var(--red)}
 .tc{font-size:1.25rem;font-weight:600;letter-spacing:-.01em;font-variant-numeric:tabular-nums}
@@ -2366,19 +2366,16 @@ html[data-look=rack]{color-scheme:dark;
 @keyframes lamp{50%{background:#5a1712;box-shadow:none}}
 [data-look=rack] #counts{font-family:var(--mono);font-weight:500;font-size:1.15rem;letter-spacing:.06em;text-transform:uppercase;color:var(--amber);background:#0b0b0a;border:1px solid #000;border-radius:2px;padding:6px 12px;box-shadow:inset 0 0 6px #000}
 [data-look=rack] #counts small{font-family:var(--sans);text-transform:none;letter-spacing:0;font-size:.8rem;color:var(--dim)}
-/* a faceplate: brushed metal, a strip across the top held by two screws */
+/* a faceplate: brushed metal, a small tab in the top left corner (set by hand so every browser draws it the same) */
 [data-look=rack] #wall{grid-template-columns:repeat(auto-fill,minmax(168px,1fr));gap:9px}
 [data-look=rack] .deck{border:1px solid #0c0d0e;border-radius:2px;font-family:var(--sans);text-transform:none;letter-spacing:0;font-size:1rem;overflow:hidden;
   background:repeating-linear-gradient(0deg,rgba(255,255,255,.022) 0 1px,transparent 1px 3px),linear-gradient(#3d4044,#2b2d30);
   box-shadow:inset 0 1px 0 rgba(255,255,255,.13),inset 0 -1px 0 rgba(0,0,0,.5),0 2px 0 #0a0a0b}
 [data-look=rack] .deck .body{padding:8px 9px 5px;gap:4px}
-[data-look=rack] .state{justify-content:space-between;font-family:var(--cond);text-transform:uppercase;font-size:.8rem;font-weight:600;letter-spacing:.2em;color:#8d8f93;
-  background:#1f2123;border-bottom:1px solid #000;padding:3px 5px;border-radius:1px 1px 0 0}
+[data-look=rack] .state{justify-content:flex-start;width:fit-content;margin:0 auto 0 0;align-self:flex-start;font-family:var(--cond);text-transform:uppercase;font-size:.8rem;font-weight:600;letter-spacing:.2em;color:#8d8f93;
+  background:#1f2123;border-bottom:1px solid #000;border-right:1px solid #000;padding:4px 9px 4px 11px;border-radius:1px 0 2px 0}
 [data-look=rack] .state.rec{background:var(--red);color:#fff;font-weight:800;box-shadow:inset 0 -6px 8px -6px rgba(0,0,0,.45)}
 [data-look=rack] .dot{display:none}
-[data-look=rack] .screw{display:block;flex:none;width:9px;height:9px;border-radius:50%;background:radial-gradient(circle at 35% 30%,#b9bcc0,#5c5f63 60%,#2c2e30);box-shadow:0 0 0 1px rgba(0,0,0,.6);position:relative;transform:rotate(var(--s1))}
-[data-look=rack] .screw:last-child{transform:rotate(var(--s2))}
-[data-look=rack] .screw::after{content:"";position:absolute;left:1px;right:1px;top:3.75px;height:1.5px;background:#17181a}
 /* the timecode window: seven segment digits behind smoked glass */
 [data-look=rack] .tc{order:1;background:#090807;border:1px solid #000;border-radius:2px;padding:6px 8px 5px;box-shadow:inset 0 2px 7px #000,0 1px 0 rgba(255,255,255,.07);line-height:0}
 [data-look=rack] .tc span{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
@@ -2568,7 +2565,7 @@ function segs(tc){
   }
   return `<svg class="tcseg" viewBox="0 0 ${x} 18" aria-hidden="true">${o}</svg>`;
 }
-// each deck gets its own slightly different strip of tape and screws, the same every time for that deck
+// each deck gets its own slightly different strip of tape, the same every time for that deck
 function quirk(id){let h=7;for(const c of String(id))h=(h*31+c.charCodeAt(0))%9973;return h;}
 // A strip of tape written by hand: its own tear at each end, its own length, tilt and shade, and every letter
 // sitting a little differently. Seeded by the deck, so a deck's tape looks the same each time it is drawn.
@@ -2598,7 +2595,7 @@ function tile(d,fresh){
   const left=d.eta==null?'':(d.eta>=3600?Math.floor(d.eta/3600)+'h '+String(Math.floor(d.eta%3600/60)).padStart(2,'0')+'m':Math.floor(d.eta/60)+' min')+' left';
   const q=quirk(d.id+d.name);
   return `<button class="deck ${d.level==='ok'?'':d.level} ${fresh?'fresh':''} ${waiting?'wait':''} ${d.recording?'rolling':''}" data-id="${esc(d.id)}" style="--s1:${q%180}deg;--s2:${(q*7)%180}deg">
-    <div class="state ${d.recording?'rec':''}"><i class="screw"></i><span class="dot"></span><span>${esc(d.recording?'REC':state)}</span><i class="screw"></i></div>
+    <div class="state ${d.recording?'rec':''}"><span class="dot"></span><span>${esc(d.recording?'REC':state)}</span></div>
     <div class="body">
       ${d.tc?`<div class="tc" data-tc="${esc(d.tc)}"><span>${esc(d.tc)}</span>${segs(d.tc)}</div>`:''}
       ${d.clip?`<div class="clip">${esc(d.clip)}</div>`:''}

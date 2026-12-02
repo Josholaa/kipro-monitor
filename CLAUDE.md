@@ -76,8 +76,10 @@ monitor makes to a deck are reads: `GET /config?action=get&paramid=…`, `GET /d
 - The IP on a tile opens the deck's own web page in a new tab. That page can control the deck. The monitor
   itself still only reads.
   The owner rejected flat, stock-looking tiles: keep it looking like real gear and a little handmade (torn
-  marker tape per deck from `tape()`, seven segment timecode from `segs()`, round LED lamps, screws, a
-  printed paper log, pop ups as panels).
+  marker tape per deck from `tape()`, seven segment timecode from `segs()`, round LED lamps, screws on the
+  rack ears and panels, a printed paper log, pop ups as panels). The Rec and Idle tab on a deck is a small
+  tab in the top left corner with no screws, by the owner's choice; its size is set by hand because Safari
+  and Chrome otherwise draw it differently.
 - Tiles stay short on words, by the owner's choice: one short line for format, codec and audio (`spec`, the
   part that differs from most decks is amber), a warning as a few words (`short_alert`), no clip name. The
   full wording is in the view opened by choosing a tile, where long lists are folded away.
