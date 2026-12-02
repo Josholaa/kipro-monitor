@@ -63,6 +63,18 @@ monitor makes to a deck are reads: `GET /config?action=get&paramid=…`, `GET /d
 - Tiles stay short on words, by the owner's choice: one short line for format, codec and audio (`spec`, the
   part that differs from most decks is amber), a warning as a few words (`short_alert`), no clip name. The
   full wording is in the view opened by choosing a tile, where long lists are folded away.
+- Clear button (v20): a tile with an alarm the deck is still holding (alarms latch on the deck) has a Clear
+  button. It only hides that alarm on the monitor (`/api/deck` with `dismiss`), the tile then says
+  "1 cleared here", and it comes back if the deck raises it again. Nothing is sent to the deck. The owner
+  asked for this because the monitor showed a held alarm the deck's own screen did not.
+- Timecode on the tiles (v20) comes from the event stream (`live_tc`), not the two second read, which is only
+  the fallback. The page asks `/api/tc` many times a second and changes only the timecode, and the full
+  refresh must never put an older timecode back. The owner asked for every frame, like the deck's front
+  panel, so between two readings the page counts frames itself (`tcRead`, `tcShow`) and each reading corrects
+  it. It only counts on a deck with a fast feed, never backwards, and stops within half a second of the
+  readings standing still, showing the last real one. `run_timecode` asks again 0.08 seconds after a reply that held events, so up
+  to about 12 requests a second per deck. **Not confirmed on real decks:** how smooth this looks there, and
+  that the decks are happy with that rate.
 - Naming: choosing the tape renames a deck in place (`renameOnTape`, `/api/deck` with `name`). The Decks
   window is a row per deck; it still saves the old "name, address" text underneath.
 

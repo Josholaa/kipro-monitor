@@ -29,10 +29,10 @@ def make(st):
             if a=='connect': return s.out('{"connectionid":3}')
             if a=='wait_for_config_events':
                 # a real Ultra reports the timecode arriving at it; with the feed pulled the value holds still
-                time.sleep(1)
+                time.sleep(0.03)     # a real deck sends timecode about 12 times a second
                 if st.kind!='u': return s.out('[]')
                 if not getattr(st,"noltc",False): t=time.time()%86400; st.tcin="%02d:%02d:%02d:%02d"%(t//3600,t%3600//60,t%60,(t*30)%30)
-                return s.out(json.dumps([{"param_id":"eParamID_InputTimecode","str_value":getattr(st,"tcin","01:00:00:00")}]))
+                return s.out(json.dumps([{"param_id":"eParamID_InputTimecode","str_value":getattr(st,"tcin","01:00:00:00")},{"param_id":"eParamID_DisplayTimecode","str_value":st.tc()}]))
             v={"eParamID_TransportState":("2","Recording") if st.rec else ("1","Idle"),"eParamID_CurrentClip":("Clip_001",""),"eParamID_SysName":(getattr(st,"sys","x"),""),
                "eParamID_TransportTimecode":(st.tc(),""),"eParamID_RecordFormat":("16",getattr(st,"fmt","1920x1080p 59.94")) if st.kind=="u" else ("0","Unknown"),"eParamID_FileType":("0","mp4"),"eParamID_TimecodeIn":("3","LTC") if st.kind=="u" else ("0","Timecode Value")}
             if st.kind=='u':

@@ -286,7 +286,7 @@ BENIGN = {"", "0", "ok", "uninitialized", "off", "none", "no", "normal", "clear"
           "no alarm", "no alarms", "inactive", "disabled", "n/a", "no warning"}
 HOST_RE = re.compile(r"^[A-Za-z0-9.\-]+(:\d{1,5})?$")
 
-VERSION = "19"
+VERSION = "20"
 NOTREC_HOLD = 6.0       # with auto-arm on, a stopped deck alerts after this many seconds (lets a stop-all disarm first)
 PARTIAL_ROLL = 15.0     # auto-arm when most decks have been recording this long, so a deck that never started alerts
 TC_STUCK = 8.0          # recording but timecode frozen this long = alert
@@ -702,6 +702,7 @@ class Deck:
         self.fails = 0
         self.error = ""
         self.tc = ""
+        self.tc_ev_at = 0.0     # when the event stream last sent a timecode
         self.scanned = False
         self.scan_note = ""
         self.rescan = False
@@ -942,7 +943,7 @@ class Deck:
                         raise ValueError("unexpected event reply")
                     for e in ev:
                         if isinstance(e, dict) and e.get("param_id") == P_TC and e.get("str_value"):
-                            self.tc = str(e["str_value"])
+                            self.tc, self.tc_ev_at = str(e["str_value"]), time.time()
                         if isinstance(e, dict) and e.get("param_id") == P_TCIN and e.get("str_value"):
                             if str(e["str_value"]) != self.tcin:
                                 self.tcin, self.tcin_changed_at = str(e["str_value"]), t0
@@ -956,9 +957,22 @@ class Deck:
                             self.ev_saved[str(e.get("param_id")) if isinstance(e, dict) else ""] = t0
                         if keep:
                             REC.write(self, "event", events=keep)
-                    self.stop.wait(0.5 if time.time() - t0 < 0.05 else 0.05)
+                    # An instant, empty reply means the deck is not holding the request open: back off.
+                    # A reply with events in it is the timecode arriving, so ask again soon (about 12 a second,
+                    # the rate the deck sends at, and what the deck's own web page does).
+                    self.stop.wait(0.5 if (time.time() - t0 < 0.05 and not ev) else 0.08)
             except Exception:
                 self.stop.wait(10)
+
+    def live_tc(self):
+        """The timecode to show. The event stream sends it many times a second; the two second read is the
+        fallback for a deck that sends none (the GO) or has gone quiet."""
+        if not self.online:
+            return ""
+        if self.tc and time.time() - self.tc_ev_at < 3:
+            return self.tc
+        with self.lock:
+            return self.values.get(P_TTC, {}).get("value") or self.tc
 
     # ---- turning readings into status -------------------------------------
     def build_snapshot(self):
@@ -1296,7 +1310,7 @@ class Deck:
             "media": media if self.online else None,
             "clip": values.get(P_CLIP, {}).get("value", "") if self.online else "",
             "sysname": values.get(P_NAME, {}).get("value", ""),
-            "tc": (values.get(P_TTC, {}).get("value") or self.tc) if self.online else "", "alerts": alerts, "level": level,
+            "tc": self.live_tc(), "alerts": alerts, "level": level,
             "params": params, "scan_note": self.scan_note, "scanned": self.scanned,
             "eta": eta if self.online else None, "hidden": hidden_n, "can_hide": can_hide,
             "tc_check": cfg.get("tc_check", True),
@@ -1609,6 +1623,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send(204, b"", "image/x-icon")
         elif path == "/":
             self.send(200, PAGE.encode("utf-8"), "text/html; charset=utf-8")
+        elif path == "/api/tc":                         # timecode only, small, asked for many times a second
+            self.send(200, {d.cfg["id"]: d.live_tc() for d in list(DECKS.values())})
         elif path == "/api/status":
             order = [d["id"] for d in CONFIG["devices"]]
             self.send(200, {
@@ -1757,7 +1773,7 @@ class Handler(BaseHTTPRequestHandler):
                     now_raised = {p: vals[p]["value"] for p in FLAGS
                                   if p in vals and (decode_alarm(vals[p]["value"]) or (False,))[0]}
                     d["dismissed"] = now_raised
-                    log(d["name"], "info", "%d alarm%s hidden by hand" % (len(now_raised), "" if len(now_raised) == 1 else "s"))
+                    log(d["name"], "info", "%d alarm%s cleared on the monitor, still held on the deck" % (len(now_raised), "" if len(now_raised) == 1 else "s"))
                 if body.get("undismiss"):
                     d["dismissed"] = {}
                     log(d["name"], "info", "Hidden alarms shown again")
@@ -1995,6 +2011,8 @@ html[data-look=rack]{color-scheme:dark;
 /* a warning is a few words on the tile. The full sentence is in the view you get by choosing the tile */
 [data-look=rack] .why{display:none}
 [data-look=rack] .whys{order:2;display:flex;flex-direction:column;gap:1px;font-family:var(--cond);font-size:.86rem;font-weight:700;letter-spacing:.07em;text-transform:uppercase;line-height:1.2}
+.clr{order:2;align-self:flex-start;margin-top:3px;padding:2px 9px;border:1px solid currentColor;border-radius:3px;font-size:.72rem;font-weight:700;letter-spacing:.08em;text-transform:uppercase;cursor:pointer;opacity:.8}
+.clr:hover,.clr:focus-visible{opacity:1;background:rgba(255,255,255,.12)}
 [data-look=rack] .whys .warn{color:var(--amber)} [data-look=rack] .whys .crit{color:#fff}
 [data-look=rack] .deck:not(.crit) .whys .crit{color:var(--red-text)}
 [data-look=rack] .whys .more{color:var(--dim);font-weight:400;text-transform:none;letter-spacing:0;font-family:var(--sans);font-size:.74rem}
@@ -2197,7 +2215,7 @@ function tile(d,fresh){
   return `<button class="deck ${d.level==='ok'?'':d.level} ${fresh?'fresh':''} ${waiting?'wait':''} ${d.recording?'rolling':''}" data-id="${esc(d.id)}" style="--s1:${q%180}deg;--s2:${(q*7)%180}deg">
     <div class="state ${d.recording?'rec':''}"><i class="screw"></i><span class="dot"></span><span>${esc(d.recording?'REC':state)}</span><i class="screw"></i></div>
     <div class="body">
-      ${d.tc?`<div class="tc"><span>${esc(d.tc)}</span>${segs(d.tc)}</div>`:''}
+      ${d.tc?`<div class="tc" data-tc="${esc(d.tc)}"><span>${esc(d.tc)}</span>${segs(d.tc)}</div>`:''}
       ${d.clip?`<div class="clip">${esc(d.clip)}</div>`:''}
       ${d.spec.length?`<div class="spec">${d.spec.map(x=>`<span class="${x.odd?'odd':''}" title="${esc(x.what)}${x.odd?', different from most decks':''}">${esc(x.text)}</span>`).join('')}</div>`:''}
       ${fmt}
@@ -2208,7 +2226,8 @@ function tile(d,fresh){
       ${d.tc_note?`<div class="note amb">${esc(d.tc_note)}</div>`:''}
       ${why?`<div class="why">${why}</div>`:''}
       ${why?`<div class="whys">${d.alerts.slice(0,3).map(a=>`<span class="${a.level}">${esc(a.short||a.msg)}</span>`).join('')}${d.alerts.length>3?`<span class="more">and ${d.alerts.length-3} more</span>`:''}</div>`:''}
-      ${d.hidden?`<div class="note hid">${d.hidden} alarm${d.hidden===1?'':'s'} hidden</div>`:''}
+      ${d.can_hide?`<span class="clr" role="button" tabindex="0" title="The deck is still holding ${d.can_hide===1?'this alarm':'these alarms'}. Clear takes ${d.can_hide===1?'it':'them'} off this tile. If the deck raises ${d.can_hide===1?'it':'one'} again, it comes back.">Clear</span>`:''}
+      ${d.hidden?`<div class="note hid">${d.hidden} cleared here</div>`:''}
       <div class="lamps">${LAMPS.map(([k,t,full])=>(k!=='alarm'||d.lamps[k])?`<span class="${d.lamps[k]||''}" title="${full}"><i></i>${t}</span>`:'').join('')}</div>
     </div>
     <div class="umd">${tape(d.name,q)}<span title="Open this deck's own web page">${esc(d.host.replace(/^\d+\.\d+\./,'.'))}</span></div>
@@ -2254,10 +2273,75 @@ async function recFiles(){
 }
 async function tick(){
   try{
-    const r=await fetch('/api/status',{cache:'no-store'}); S=await r.json(); misses=0; $('link').style.display='none'; render();
+    const r=await fetch('/api/status',{cache:'no-store'}); S=await r.json(); if(performance.now()-tcAt<500) for(const d of S.decks){ const c=CLK[d.id]; if(d.tc&&c&&c.shown) d.tc=c.shown; } misses=0; $('link').style.display='none'; render();
   }catch(e){ if(++misses>=3){$('link').style.display='block'; window._alarm=true; document.title='(!) NOT LIVE - Ki Pro Monitor';} }
 }
 setInterval(tick,1000); tick();
+// Timecode. A deck sends its timecode about 12 times a second, so the page asks for it on its own quick
+// request. Between two readings the page counts the frames itself, so the display rolls through every frame
+// like the deck's front panel, and each reading corrects the count. When readings stop changing, counting
+// stops within half a second and the last real reading shows. A deck with no fast feed is never counted.
+const CLK={}; let tcAt=-1e9;
+const tcParts=v=>{ const m=/^(\d\d)(\D)(\d\d)(\D)(\d\d)(\D)(\d\d)$/.exec(v); return m?{h:+m[1],m:+m[3],s:+m[5],f:+m[7],sep:[m[2],m[4],m[6]]}:null; };
+function tcRead(id,v,now){
+  const p=tcParts(v), c=CLK[id];
+  if(!c||!p){ CLK[id]={v,p,at:now,max:p?p.f:0,rolled:false,run:false,shown:v}; return; }
+  if(v===c.v) return;
+  const gap=now-c.at; c.at=now;
+  if(c.p&&p.f<c.p.f) c.rolled=true;                      // the frames have wrapped once, so the top frame number is known
+  if(p.f>c.max) c.max=p.f;
+  c.v=v; c.p=p;
+  c.base=[24,25,30,50,60].find(b=>b>c.max)||(c.max+1);
+  c.rate=c.base*((c.base===25||c.base===50)?1:1000/1001);
+  const total=((p.h*60+p.m)*60+p.s)*c.base+p.f;
+  if(!c.rolled||gap>400){ c.run=false; return; }
+  if(c.run&&c.b0===c.base){
+    const err=total-(c.f0+(now-c.t0)*c.rate/1000);
+    if(Math.abs(err)>c.base/4){ c.f0=total; c.t0=now; c.floor=-1; }   // well off: take the deck's number as it is
+    else c.f0+=err*(err>0?0.5:0.1);                                   // close: lean towards the deck's number
+  } else { c.run=true; c.b0=c.base; c.f0=total; c.t0=now; c.floor=-1; }
+}
+function tcShow(c,now){
+  if(!c.run) return c.v;
+  if(now-c.at>500){ c.run=false; return c.v; }
+  let n=Math.floor(c.f0+(now-c.t0)*c.rate/1000);
+  if(n<c.floor) n=c.floor; else c.floor=n;               // never count backwards
+  const b=c.base, s=Math.floor(n/b), ss=s%60, mm=Math.floor(s/60)%60, hh=Math.floor(s/3600)%24, two=x=>String(x).padStart(2,'0');
+  let f=n%b;
+  if(c.p.sep[2]===';'&&ss===0&&mm%10!==0){ const d=b>30?4:2; if(f<d) f=d; }   // drop frame skips these numbers
+  return two(hh)+c.p.sep[0]+two(mm)+c.p.sep[1]+two(ss)+c.p.sep[2]+two(f);
+}
+function setTc(el,v){
+  const old=el.dataset.tc||'', gs=el.querySelectorAll('g'); el.dataset.tc=v;
+  if(old.replace(/\d/g,'0')!==v.replace(/\d/g,'0')||gs.length!==v.replace(/\D/g,'').length){ el.innerHTML=`<span>${esc(v)}</span>${segs(v)}`; return; }
+  el.firstElementChild.textContent=v;
+  let g=0;
+  for(let i=0;i<v.length;i++){
+    if(SEG[v[i]]===undefined) continue;
+    if(v[i]!==old[i]){ let k=0; for(const key in POLY) gs[g].children[k++].setAttribute('class',SEG[v[i]].includes(key)?'on':''); }
+    g++;
+  }
+}
+function tcFrame(){
+  const now=performance.now();
+  if(S&&!document.hidden) for(const b of $('wall').querySelectorAll('.deck')){
+    const c=CLK[b.dataset.id], el=b.querySelector('.tc'); if(!c||!el) continue;
+    const v=c.shown=tcShow(c,now);
+    if(el.dataset.tc!==v) setTc(el,v);
+  }
+  requestAnimationFrame(tcFrame);
+}
+async function tcTick(){
+  try{
+    if(!document.hidden && S && !misses){
+      const t=await (await fetch('/api/tc',{cache:'no-store'})).json(), now=performance.now();
+      tcAt=now;
+      for(const id in t){ if(t[id]) tcRead(id,t[id],now); else delete CLK[id]; }
+    }
+  }catch(e){}
+  setTimeout(tcTick,30);
+}
+tcTick(); requestAnimationFrame(tcFrame);
 
 function beep(){
   if(!soundOn||!ctx||!window._alarm) return;
@@ -2359,6 +2443,7 @@ function renameOnTape(id,strip){
   box.onblur=()=>finish(true);
 }
 $('wall').onclick=e=>{const b=e.target.closest('.deck'); if(!b) return;
+  if(e.target.closest('.clr')){ post('/api/deck',{id:b.dataset.id,dismiss:true}).then(()=>tick()).catch(x=>alert(x.message)); return; }
   if(e.target.closest('.umd>span:last-child')){ const d=S.decks.find(x=>x.id===b.dataset.id); if(d) window.open('http://'+d.host+'/','_blank','noopener'); return; }
   const strip=e.target.closest('.umd>span:first-child'); if(strip&&document.documentElement.dataset.look==='rack'){ renameOnTape(b.dataset.id,strip); return; }
   openId=b.dataset.id; fillDeck(true); $('dlgDeck').showModal();};
@@ -2380,8 +2465,8 @@ function fillDeck(force){
   h+=`<label class="chk"><input type="checkbox" id="cmpc" ${d.compare?'checked':''}><span>Compare format and codec with the other decks<small>Off if this deck is meant to record something different.</small></span></label>`;
   h+=`<label class="chk"><input type="checkbox" id="cmpa" ${d.compare_audio?'checked':''} ${d.compare?'':'disabled'}><span>Compare audio with the other decks<small>Off if this deck is meant to have different audio, such as 16 channels on a program deck.</small></span></label>`;
   if(d.can_hide||d.hidden){ h+='<div class="row" style="justify-content:flex-start;margin:10px 0 0">';
-    if(d.can_hide) h+=`<button id="hide">Hide ${d.can_hide} current alarm${d.can_hide===1?'':'s'}</button>`;
-    if(d.hidden) h+=`<button id="unhide" class="quiet">Show ${d.hidden} hidden</button>`;
+    if(d.can_hide) h+=`<button id="hide">Clear ${d.can_hide} held alarm${d.can_hide===1?'':'s'}</button>`;
+    if(d.hidden) h+=`<button id="unhide" class="quiet">Show ${d.hidden} cleared</button>`;
     h+='</div><p class="hint">A hidden alarm comes back if the deck clears it and raises it again.</p>'; }
   if(d.params.length){
     const what={status:'Alerts on a fault',input:'Alerts on no video',alarm:'Warns when active',media:'Media level',info:'Shown only',slot:'Shown only',flag:'Alerts when raised'};
