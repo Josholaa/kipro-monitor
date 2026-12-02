@@ -35,6 +35,12 @@ try:
     check('M4 the deck list can not be changed in the demo', 'Leave the demo' in post('/api/devices', {'text': 'X, 10.0.0.1'}).get('error', ''))
     post('/api/demo', {'deck': 'all', 'what': 'rec', 'on': True}); time.sleep(6); s = st()
     check('M5 Roll all: all six recording, an Ultra on time of day, a GO counting from one hour', all(d['recording'] for d in s['decks']) and s['decks'][3]['tc'].startswith('01:00:0') and s['decks'][0]['tc'][:2] == time.strftime('%H'), [d['tc'] for d in s['decks']])
+    def tc_rate(secs=4):
+        seen, end = set(), time.time() + secs
+        while time.time() < end: seen.add(get('/api/tc')['9001']); time.sleep(0.02)
+        return len(seen) / secs
+    fast = tc_rate(); post('/api/settings', {'gentle': True}); time.sleep(1); slow = tc_rate(); post('/api/settings', {'gentle': False})
+    check('M5 timecode readings: several a second as normal, about two a second with the gentle setting', fast > 5 and 1 <= slow <= 3 and st()['gentle'] is False, (fast, slow))
     post('/api/demo', {'deck': '0', 'what': 'novid', 'on': True}); post('/api/demo', {'deck': '4', 'what': 'off', 'on': True}); time.sleep(10); s = st()
     check('M6 a fault on one pretend deck shows on that deck only', 'No video input' in [a['msg'] for a in s['decks'][0]['alerts']] and not s['decks'][1]['alerts'], [a['msg'] for a in s['decks'][0]['alerts']])
     check('M6 a pretend deck that stops answering alerts', 'No response from deck' in [a['msg'] for a in s['decks'][4]['alerts']], [a['msg'] for a in s['decks'][4]['alerts']])

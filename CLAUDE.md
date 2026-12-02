@@ -88,7 +88,9 @@ monitor makes to a deck are reads: `GET /config?action=get&paramid=…`, `GET /d
   panel, so between two readings the page counts frames itself (`tcRead`, `tcShow`) and each reading corrects
   it. It only counts on a deck with a fast feed, never backwards, and stops within half a second of the
   readings standing still, showing the last real one. `run_timecode` asks again 0.08 seconds after a reply that held events, so up
-  to about 12 requests a second per deck. **Not confirmed on real decks:** how smooth this looks there, and
+  to about 12 requests a second per deck. The **gentle setting** (v23, `gentle`, in the Decks window) drops that
+  back to about 2 a second, as before v20; the owner asked for it as a margin because the fast rate has never
+  run on real decks. The page then counts frames for up to 1.2 seconds between readings. **Not confirmed on real decks:** how smooth this looks there, and
   that the decks are happy with that rate.
 - Naming: choosing the tape renames a deck in place (`renameOnTape`, `/api/deck` with `name`). The Decks
   window is a row per deck; it still saves the old "name, address" text underneath.

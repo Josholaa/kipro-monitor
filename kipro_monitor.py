@@ -287,7 +287,7 @@ BENIGN = {"", "0", "ok", "uninitialized", "off", "none", "no", "normal", "clear"
           "no alarm", "no alarms", "inactive", "disabled", "n/a", "no warning"}
 HOST_RE = re.compile(r"^[A-Za-z0-9.\-]+(:\d{1,5})?$")
 
-VERSION = "22"
+VERSION = "23"
 NOTREC_HOLD = 6.0       # with auto-arm on, a stopped deck alerts after this many seconds (lets a stop-all disarm first)
 PARTIAL_ROLL = 15.0     # auto-arm when most decks have been recording this long, so a deck that never started alerts
 TC_STUCK = 8.0          # recording but timecode frozen this long = alert
@@ -296,7 +296,7 @@ TCIN_SETTLE = 10.0      # a real Ultra freezes its incoming timecode for about 4
 
 DEFAULT_CONFIG = {"record": False, "poll_seconds": 2, "media_warn_pct": 15, "media_warn_min": 20, "auto_arm": True,
                   "armed": False, "look": "rack", "show_minutes": 0, "devices": [],
-                  "mark_buttons": ["In", "Out", "Mark"]}
+                  "mark_buttons": ["In", "Out", "Mark"], "gentle": False}
 AUTO = {"suppress": False, "partial_since": None, "rolling": False}
 LOOKS = ("rack", "table")          # an older setting for a look that is gone falls back to the first
 SCAN_PORT = int(os.environ.get("KIPRO_SCAN_PORT", "80"))
@@ -1043,7 +1043,8 @@ class Deck:
                     # An instant, empty reply means the deck is not holding the request open: back off.
                     # A reply with events in it is the timecode arriving, so ask again soon (about 12 a second,
                     # the rate the deck sends at, and what the deck's own web page does).
-                    self.stop.wait(0.5 if (time.time() - t0 < 0.05 and not ev) else 0.08)
+                    # With the gentle setting on it asks about twice a second instead, as versions before 20 did.
+                    self.stop.wait(0.5 if (CONFIG.get("gentle") or (time.time() - t0 < 0.05 and not ev)) else 0.08)
             except Exception:
                 self.stop.wait(10)
 
@@ -1611,7 +1612,7 @@ def demo_stop():
             return
         real, tmp = DEMO["real"], HISTORY_PATH
         with config_lock:
-            keep = {k: CONFIG[k] for k in ("look", "mark_buttons") if k in CONFIG}     # choices worth keeping
+            keep = {k: CONFIG[k] for k in ("look", "mark_buttons", "gentle") if k in CONFIG}     # choices worth keeping
             CONFIG.clear()
             CONFIG.update(real["config"], **keep)
             HISTORY_PATH, MARKS = real["history"], real["marks"]
@@ -1932,6 +1933,7 @@ class Handler(BaseHTTPRequestHandler):
                 "rec": REC.status(),
                 "mark_buttons": CONFIG.get("mark_buttons") or [],
                 "demo": demo_status(),
+                "gentle": bool(CONFIG.get("gentle")),
                 "marks": [{f: m.get(f, "") for f in ("id", "t", "label", "note", "tc")}
                           for m in MARKS if day_of(m.get("t", 0)) == day_of(time.time())][-4:],   # the page shows the newest four
                 "marks_today": sum(1 for m in MARKS if day_of(m.get("t", 0)) == day_of(time.time())),
@@ -2048,6 +2050,8 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/api/settings":
                 if "auto_arm" in body:
                     CONFIG["auto_arm"] = bool(body["auto_arm"])
+                if "gentle" in body:
+                    CONFIG["gentle"] = bool(body["gentle"])
                 if body.get("look") in LOOKS:
                     CONFIG["look"] = body["look"]
                 if isinstance(body.get("mark_buttons"), list):
@@ -2512,6 +2516,7 @@ html[data-look=table]{--bg:#fff; --text:#111; --dim:#666; --box:#f3f3f3; --line:
   <label class="lbl" for="plan">Planned record length, as hours:minutes. For example 3:00 is three hours</label>
   <input id="plan" type="text" placeholder="Off. Nothing set" autocomplete="off">
   <label class="chk"><input type="checkbox" id="auto"><span>Arm automatically<small>Arms when the decks roll, disarms when they all stop.</small></span></label>
+  <label class="chk"><input type="checkbox" id="gentle"><span>Go gentle on the decks<small>Asks each deck for timecode about twice a second, not twelve. Timecode on the page is a little less exact.</small></span></label>
   </details>
   <details><summary>Look</summary>
   <label class="lbl" for="look">For everyone viewing</label>
@@ -2716,7 +2721,7 @@ function tcRead(id,v,now){
   c.base=[24,25,30,50,60].find(b=>b>c.max)||(c.max+1);
   c.rate=c.base*((c.base===25||c.base===50)?1:1000/1001);
   const total=((p.h*60+p.m)*60+p.s)*c.base+p.f;
-  if(!c.rolled||gap>400){ c.run=false; return; }
+  if(!c.rolled||gap>(S.gentle?1000:400)){ c.run=false; return; }       // gentle: readings come about twice a second
   if(c.run&&c.b0===c.base){
     const err=total-(c.f0+(now-c.t0)*c.rate/1000);
     if(Math.abs(err)>c.base/4){ c.f0=total; c.t0=now; c.floor=-1; }   // well off: take the deck's number as it is
@@ -2725,7 +2730,7 @@ function tcRead(id,v,now){
 }
 function tcShow(c,now){
   if(!c.run) return c.v;
-  if(now-c.at>500){ c.run=false; return c.v; }
+  if(now-c.at>(S.gentle?1200:500)){ c.run=false; return c.v; }
   let n=Math.floor(c.f0+(now-c.t0)*c.rate/1000);
   if(n<c.floor) n=c.floor; else c.floor=n;               // never count backwards
   const b=c.base, s=Math.floor(n/b), ss=s%60, mm=Math.floor(s/60)%60, hh=Math.floor(s/3600)%24, two=x=>String(x).padStart(2,'0');
@@ -2796,7 +2801,7 @@ function showText(on){ if(on) syncTxt(); $('txtBox').hidden=!on; $('rows').hidde
 $('addRow').onclick=()=>{ syncTxt(); $('txt').value+=($('txt').value.trim()?'\n':'')+'New deck, '; drawRows(); const n=document.querySelectorAll('.dn'); n[n.length-1].select(); };
 $('asText').onclick=()=>showText(true);
 $('asRows').onclick=()=>showText(false);
-$('edit').onclick=()=>{ $('txt').value=(S?S.decks:[]).map(d=>d.name+', '+d.host).join('\n'); showText(false); $('warn').value=S?S.media_warn_pct:15; $('warnmin').value=S?S.media_warn_min:20; $('plan').value=(S&&S.show_minutes)?Math.floor(S.show_minutes/60)+':'+String(S.show_minutes%60).padStart(2,'0'):''; $('auto').checked=S?S.auto_arm:true; $('look').value=S?S.look:'rack'; $('found').textContent=''; $('err').textContent=''; recFiles(); $('dlgDecks').showModal(); };
+$('edit').onclick=()=>{ $('txt').value=(S?S.decks:[]).map(d=>d.name+', '+d.host).join('\n'); showText(false); $('warn').value=S?S.media_warn_pct:15; $('warnmin').value=S?S.media_warn_min:20; $('plan').value=(S&&S.show_minutes)?Math.floor(S.show_minutes/60)+':'+String(S.show_minutes%60).padStart(2,'0'):''; $('gentle').checked=!!(S&&S.gentle); $('auto').checked=S?S.auto_arm:true; $('look').value=S?S.look:'rack'; $('found').textContent=''; $('err').textContent=''; recFiles(); $('dlgDecks').showModal(); };
 $('rec').onclick=async()=>{ if(!S) return; $('err').textContent=''; try{ await post('/api/record',{on:!S.rec.on}); await tick(); recFiles(); }catch(e){ $('err').textContent=e.message; } };
 $('cancel').onclick=()=>$('dlgDecks').close();
 $('look').onchange=()=>{document.documentElement.dataset.look=$('look').value;};   // preview before saving
@@ -2846,7 +2851,7 @@ $('pre').onclick=()=>{ $('plan2').value=planText(); $('planMsg').className='hint
 $('preAgain').onclick=preCheck; $('preClose').onclick=()=>$('dlgPre').close();
 $('find').onclick=findDecks;
 $('find0').onclick=()=>{ $('edit').onclick(); findDecks(); };
-$('save').onclick=async()=>{ try{ syncTxt(); if(!S.demo.on) await post('/api/devices',{text:$('txt').value}); await post('/api/settings',{media_warn_pct:$('warn').value,media_warn_min:$('warnmin').value,show_length:$('plan').value,auto_arm:$('auto').checked,look:$('look').value}); $('dlgDecks').close(); tick(); }catch(e){ $('err').textContent=e.message; } };
+$('save').onclick=async()=>{ try{ syncTxt(); if(!S.demo.on) await post('/api/devices',{text:$('txt').value}); await post('/api/settings',{media_warn_pct:$('warn').value,media_warn_min:$('warnmin').value,show_length:$('plan').value,auto_arm:$('auto').checked,gentle:$('gentle').checked,look:$('look').value}); $('dlgDecks').close(); tick(); }catch(e){ $('err').textContent=e.message; } };
 
 // Choosing the tape renames the deck right there. Choosing anywhere else on a tile opens its full view.
 let renaming=false; const openSecs=new Set();
